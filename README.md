@@ -54,8 +54,8 @@ sudo ./install.sh --registry cn --overwrite-config
 ```
 
 Existing configuration is backed up under `/opt/dcnetio/config-backup.*` before
-replacement. Existing command symlinks are updated automatically; an unrelated
-regular file at `/usr/bin/dc` is left untouched and reported as an error. Package,
+replacement. The command is linked at `/usr/local/bin/dc`, leaving the system
+`/usr/bin/dc` untouched. Existing local regular files are backed up before linking. Package,
 image-pull and service-start failures stop installation with a nonzero status.
 Docker installed through Snap must be migrated manually before installation.
 

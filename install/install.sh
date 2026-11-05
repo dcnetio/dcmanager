@@ -53,10 +53,6 @@ echo $BEGINTIME '>>  start dc  node install...'
 if [[ -f /etc/needrestart/needrestart.conf ]]; then
     sed -i "/#\$nrconf{restart} = 'i';/s/.*/\$nrconf{restart} = 'a';/" /etc/needrestart/needrestart.conf
 fi
-if [[ -e /usr/bin/dc && ! -L /usr/bin/dc ]]; then
-    echo '/usr/bin/dc is an existing regular file; move it before installing.' >&2
-    exit 1
-fi
 [[ -f "$localbindir/dc" ]] || { echo 'Missing packaged dc binary.' >&2; exit 1; }
 install -d -m 755 "$installetcdir"
 exec 9>"$installdir/.install.lock"
@@ -105,7 +101,13 @@ fi
 install -m 755 "$localbindir/dc" "$installbindir/dc.new"
 mv -f "$installbindir/dc.new" "$installbindir/dc"
 install -m 755 "$uninstallscript" "$installbindir/uninstall.sh"
-ln -sfn "$installbindir/dc" /usr/bin/dc
+install -d -m 755 /usr/local/bin
+if [[ -e /usr/local/bin/dc && ! -L /usr/local/bin/dc ]]; then
+    command_backup=$(mktemp /usr/local/bin/dc.backup.XXXXXXXX)
+    cp -a /usr/local/bin/dc "$command_backup"
+    echo "Existing local command backed up to $command_backup"
+fi
+ln -sfn "$installbindir/dc" /usr/local/bin/dc
 #set command completion
 sudo mkdir -p /etc/bash_completion.d
 sudo cp "$installetcdir/dc.bash_completion" /etc/bash_completion.d/dc

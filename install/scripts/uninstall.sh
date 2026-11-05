@@ -71,9 +71,11 @@ if [ -d $installdir ] && [ -d $installdir/bin ]; then
     rm -f /etc/systemd/system/dc.service
     systemctl daemon-reload
     rm -f "$installdir/bin/dc" "$installdir/bin/uninstall.sh"
-    if [[ -L /usr/bin/dc && "$(readlink /usr/bin/dc)" == "$installdir/bin/dc" ]]; then
-        rm -f /usr/bin/dc
-    fi
+    for command_path in /usr/local/bin/dc /usr/bin/dc; do
+        if [[ -L "$command_path" && "$(readlink "$command_path")" == "$installdir/bin/dc" ]]; then
+            rm -f "$command_path"
+        fi
+    done
     rm -f /etc/bash_completion.d/dc
     echo "Uninstalling dc done."
  else

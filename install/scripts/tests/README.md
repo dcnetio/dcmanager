@@ -41,7 +41,7 @@ packages or alter the host's repository files.
 The installer defaults to keeping existing configuration and image references.
 `--overwrite-config` explicitly replaces them after creating a backup. Optional
 needrestart configuration is skipped when absent, existing command symlinks are
-updated, and regular files at the command path cause an explicit failure.
+updated in `/usr/local/bin`, leaving the system `/usr/bin/dc` untouched.
 
 These checks do not prove behavior against a live Docker daemon or systemd host.
 Do not run `uninstall.sh` as a test: its entry point removes installed resources.

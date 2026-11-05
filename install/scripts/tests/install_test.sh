@@ -4,13 +4,14 @@ scripts_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 export test_root="$test_dir/host" test_calls="$test_dir/commands"
-mkdir -p "$test_root/etc/bash_completion.d" "$test_root/etc/systemd/system" "$test_root/usr/bin" "$test_dir/package/scripts" "$test_dir/package/bin" "$test_dir/package/etc"
+mkdir -p "$test_root/etc/bash_completion.d" "$test_root/etc/systemd/system" "$test_root/usr/bin" "$test_root/usr/local/bin" "$test_dir/package/scripts" "$test_dir/package/bin" "$test_dir/package/etc"
 printf '%s\n' 'ID=ubuntu' 'VERSION_CODENAME=jammy' > "$test_root/etc/os-release"
 printf '%s\n' 'new-binary' > "$test_dir/package/bin/dc"
 cp "$scripts_dir/../etc/"* "$test_dir/package/etc/"
 cp "$scripts_dir/uninstall.sh" "$test_dir/package/scripts/"
 # Redirect every absolute host path used by the entry point into the fixture.
 sed -e "s|/opt/dcnetio|$test_root/opt/dcnetio|g" \
+    -e "s|/usr/local/bin|$test_root/usr/local/bin|g" \
     -e "s|/usr/bin/dc|$test_root/usr/bin/dc|g" \
     -e "s|/etc/|$test_root/etc/|g" \
     -e "s|\$localbasedir$test_root/etc/|\$localbasedir/etc/|g" \
@@ -50,7 +51,7 @@ MOCKS
 bash "$test_dir/package/install.sh" --registry cn > "$test_dir/output"
 grep -Fxq domestic "$test_calls"
 grep -q '^registry: cn$' "$test_root/opt/dcnetio/etc/manage_config.yaml"
-[[ -L "$test_root/usr/bin/dc" ]]
+[[ -L "$test_root/usr/local/bin/dc" ]]
 printf '%s\n' 'nodeImage: pinned:v9' 'registry: cn' > "$test_root/opt/dcnetio/etc/manage_config.yaml"
 : > "$test_calls"
 bash "$test_dir/package/install.sh" --registry en > "$test_dir/output"
@@ -72,8 +73,9 @@ for snapshot in "$test_root/opt/dcnetio/"config-backup.*; do
     if grep -q '^nodeImage: pinned:v9$' "$snapshot/manage_config.yaml" 2>/dev/null; then backup_found=true; fi
 done
 [[ "$backup_found" == true ]]
-rm "$test_root/usr/bin/dc"
+rm "$test_root/usr/local/bin/dc"
 printf '%s\n' unrelated > "$test_root/usr/bin/dc"
-! bash "$test_dir/package/install.sh" > "$test_dir/output" 2> "$test_dir/error"
+bash "$test_dir/package/install.sh" > "$test_dir/output" 2> "$test_dir/error"
 [[ $(cat "$test_root/usr/bin/dc") == unrelated ]]
+[[ -L "$test_root/usr/local/bin/dc" ]]
 printf '%s\n' 'Installer entry checks passed (redirected fixture and mock commands only).'
