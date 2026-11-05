@@ -178,12 +178,6 @@ function valid_docker_tag(){
 function get_docker_newesttag_list(){
     local repository="$1" token tags candidate
     newest_docker_tag=latest
-    if [[ "${region:-en}" == cn ]]; then
-        if candidate=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://ghcr.dcnetio.cloud/$repository") && valid_docker_tag "$candidate"; then
-            newest_docker_tag="$candidate"
-            return 0
-        fi
-    fi
     if token=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://ghcr.io/token?scope=repository:$repository:pull" | jq -er '.token'); then
         if tags=$(curl -fsSL --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repository/tags/list" | jq -er '.tags[]'); then
             candidate=$(printf '%s\n' "$tags" | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1) || candidate=''
@@ -193,11 +187,7 @@ function get_docker_newesttag_list(){
             fi
         fi
     fi
-    if candidate=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://ghcr.dcnetio.cloud/$repository") && valid_docker_tag "$candidate"; then
-        newest_docker_tag="$candidate"
-    else
-        echo "Unable to resolve a valid tag for $repository; using latest." >&2
-    fi
+    echo "Unable to resolve a valid tag for $repository; using latest." >&2
 }
 
 
@@ -245,7 +235,11 @@ function pull_existing_images(){
     for field in pccsImage chainImage upgradeImage nodeImage teeReportServerImage; do
         image=$(read_config_scalar "$config_file" "$field") || return 1
         [[ -n "$image" ]] || continue
-        docker pull "$image" || return 1
+        echo "Pulling configured $field: $image"
+        if ! docker pull "$image"; then
+            echo "Failed to pull $field=$image from $config_file. Existing configuration was preserved; --registry changes installation mirrors, not existing image references. Verify that this repository and tag exist before correcting this field." >&2
+            return 1
+        fi
     done
     pull_configured_badger_image "$1"
 }
@@ -324,8 +318,14 @@ function install_regional_images(){
             dcstorage) field=nodeImage ;;
             dcteereportserver) field=teeReportServerImage ;;
         esac
-        get_docker_newesttag_list "dcnetio/$name"
-        image="$image_registry/$name:$newest_docker_tag"
+        if [[ "$name" == dcteereportserver ]]; then
+            image=$(read_config_scalar "$staged/manage_config.yaml" teeReportServerImage) || { rm -rf "$staged"; return 1; }
+            image="${image:-ghcr.io/dcnetio/dcteereportserver:0.1.2}"
+        else
+            get_docker_newesttag_list "dcnetio/$name"
+            image="$image_registry/$name:$newest_docker_tag"
+        fi
+        echo "Pulling $field: $image"
         if ! docker pull "$image" || ! set_config_scalar "$staged/manage_config.yaml" "$field" "$image"; then
             echo "Failed to prepare $name; configuration unchanged." >&2
             rm -rf "$staged"

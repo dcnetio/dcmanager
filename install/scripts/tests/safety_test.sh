@@ -144,7 +144,7 @@ get_docker_newesttag_list dcnetio/dcstorage
 tag_mode=fallback
 fallback_tag=0.2.1
 get_docker_newesttag_list dcnetio/dcstorage
-[[ "$newest_docker_tag" == 0.2.1 ]]
+[[ "$newest_docker_tag" == latest ]]
 for fallback_tag in '<html>Bad gateway</html>' '502 Bad Gateway' '' 'v1;echo'; do
     get_docker_newesttag_list dcnetio/dcstorage 2> "$test_dir/error"
     [[ "$newest_docker_tag" == latest ]]
@@ -177,7 +177,7 @@ grep -q -- '--overwrite-config' "$test_dir/help"
 region=cn
 fallback_tag=2.3.4
 get_docker_newesttag_list dcnetio/dcstorage
-[[ "$newest_docker_tag" == 2.3.4 ]]
+[[ "$newest_docker_tag" == latest ]]
 region=en
 
 # Exercise both regional branches, including partial pull failure.
@@ -210,7 +210,7 @@ for image_region in cn en; do
     fi
     [[ $(wc -l < "$command_log") -eq 5 ]]
     grep -Fxq "nodeImage: $expected_registry/dcstorage:1.2.3" "$config_file"
-    grep -Fxq "teeReportServerImage: $expected_registry/dcteereportserver:1.2.3" "$config_file"
+    grep -Fxq "teeReportServerImage: ghcr.io/dcnetio/dcteereportserver:0.1.2" "$config_file"
 done
 ! compgen -G "$test_dir/.images.*" >/dev/null
 

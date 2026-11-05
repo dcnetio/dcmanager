@@ -14,3 +14,5 @@ pccsImage: ghcr.io/dcnetio/pccs:latest
 registry: cn
 chainBootNode:
 chainExposeFlag:   # "enable" or "disable"
+
+teeReportServerImage: ghcr.io/dcnetio/dcteereportserver:0.1.2

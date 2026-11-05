@@ -60,7 +60,9 @@ Docker installed through Snap must be migrated manually before installation.
 
 Installation prepares all five core images, including the report agent, before
 writing the resolved image references. Both domestic and international branches
-use the same validation and failure handling. Badger Service retains its explicit
+use the same validation and failure handling. The report agent uses the exact
+`teeReportServerImage` reference (default `ghcr.io/dcnetio/dcteereportserver:0.1.2`),
+without assuming the domestic mirror publishes it or a `latest` tag. Badger Service retains its explicit
 configured pin and is never upgraded implicitly.
 
 Reinstallation stops the maintenance daemon, serializes configuration replacement
