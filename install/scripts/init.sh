@@ -9,92 +9,33 @@ function version_lt() { test "$(echo "$@" | tr " " "\n" | sort -rV | head -n 1)"
 function version_ge() { test "$(echo "$@" | tr " " "\n" | sort -rV | head -n 1)" == "$1"; }
 
 
+# Limit package operations to installer-owned sources; leave host repositories untouched.
+function dc_apt(){
+    sudo apt-get -o "Dir::Etc::sourcelist=$dc_apt_sources" \
+        -o 'Dir::Etc::sourceparts=-' -o 'APT::Get::List-Cleanup=0' \
+        -o 'APT::Update::Error-Mode=any' "$@"
+}
+
+function prepare_install_sources(){
+    local region="$1" codename="$2" architecture="$3" target="$4" mirror security
+    [[ "$codename" =~ ^[a-z]+$ ]] || return 1
+    [[ "$architecture" == amd64 ]] || { echo 'Only amd64 hosts are supported.' >&2; return 1; }
+    mirror=https://archive.ubuntu.com/ubuntu
+    security=https://security.ubuntu.com/ubuntu
+    if [[ "$region" == cn ]]; then
+        mirror=https://mirrors.aliyun.com/ubuntu
+        security="$mirror"
+    fi
+    printf 'deb %s %s main restricted universe multiverse\ndeb %s %s-updates main restricted universe multiverse\ndeb %s %s-security main restricted universe multiverse\ndeb %s %s-backports main restricted universe multiverse\n' \
+        "$mirror" "$codename" "$mirror" "$codename" "$security" "$codename" "$mirror" "$codename" > "$target"
+    chmod 644 "$target"
+}
+
 ##Necessary software installation
 function install_base_depenencies(){
-    ## 1. set to update /etc/apt/sources.list
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.0   set to update /etc/apt/sources.list' ${NC}
-
-    # 1.1 backup sources.list
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.1   backup /etc/apt/sources.list' ${NC}
-    sudo mv /etc/apt/sources.list /etc/apt/sources.list.old.$(date '+%Y%m%d%H%M%S')
-
-    # 1.2 create new sources.list , with 777 privileges
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.2   create new sources.list , with 777 privileges' ${NC}
-    sudo touch /etc/apt/sources.list
-    sudo chmod 777 /etc/apt/sources.list
-
-    # 1.3 set the aliyun sources 
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.3   set the  sources  for registry' ${NC}
-    if [ $1 = "cn" ]; then
-        echo "deb http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs) main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-security main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-updates main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-proposed main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-backports main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs) main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-security main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-updates main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-proposed main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://mirrors.aliyun.com/ubuntu/ $(lsb_release -cs)-backports main restricted universe multiverse" >> /etc/apt/sources.list
-    else
-        echo "deb http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs) main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-security main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-updates main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-proposed main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-backports main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs) main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-security main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-updates main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-proposed main restricted universe multiverse" >> /etc/apt/sources.list
-        echo "deb-src http://archive.ubuntu.com/ubuntu/ $(lsb_release -cs)-backports main restricted universe multiverse" >> /etc/apt/sources.list
-    fi
-    ## 1.4 update apt-get
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.4.   sudo apt-get update' ${NC}
-    sudo apt-get update
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "1.4.   sudo apt-get update failed" ${NC}  && exit 
-    fi
-    ## 1.5 upgrade apt-get
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.5.   sudo apt-get upgrade' ${NC}
-    sudo apt-get upgrade -y 
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "1.5.   sudo apt-get upgrade failed" ${NC}  && exit 
-    fi
-
-    ## 1.6 install build-essential 
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.6.   sudo apt-get install build-essential' ${NC}
-    sudo apt-get -y install   build-essential 
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "1.6.   sudo apt-get install build-essential failed" ${NC}  && exit 
-    fi
-
-    ## 1.7 install libssl-dev 
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.7.   sudo apt-get install  libssl-dev' ${NC}
-    sudo apt-get -y install   libssl-dev  
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "1.7.   sudo apt-get install  libssl-dev failed" ${NC}  && exit 
-    fi
-
-    ## 1.8 install dkms
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.8.   sudo apt-get install  dkms' ${NC}
-    sudo apt-get  -y install dkms 
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "1.8.   sudo apt-get install  dkms failed" ${NC}  && exit 
-    fi
-
-    ## 1.9 install git 
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.9.   sudo apt-get  install  git' ${NC}
-    sudo apt-get -y install  git 
-    ## 1.10 install jq 
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.10.   sudo apt-get  install  jq' ${NC}
-    sudo apt-get -y install  jq 
-    ## 1.11 install curl
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.11.   sudo apt-get  install  curl' ${NC}
-    sudo apt-get -y install  curl 
-     ## 1.12 install wget
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  1.12.   sudo apt-get  install  wget' ${NC}
-    sudo apt-get -y install  wget 
-
+    echo 'Installing dependencies using installer-owned Ubuntu sources...'
+    dc_apt update || { echo 'Ubuntu package index update failed; check network and mirror availability.' >&2; return 1; }
+    dc_apt install -y build-essential libssl-dev dkms git jq curl wget ca-certificates gnupg
 }
 
  ## 2.0 sgx driver installation
@@ -111,12 +52,12 @@ function install_sgx_env(){
             fi
             result=$(echo '381c32da43ad500bac104601341c8f53f63e4e6f507259b463fa920b3e67bc4f sgx_linux_x64_driver_1.41.bin' | sha256sum -c | grep -e 'OK' -e '成功')
             if [[ $result = "" ]]; then 
-                echo -e ${RED} "2.0. sgx_linux_x64_driver_1.41.bin checksum failed" ${NC} && exit 
+                echo -e ${RED} "2.0. sgx_linux_x64_driver_1.41.bin checksum failed" ${NC} && exit 1
             fi
             chmod +x sgx_linux_x64_driver_1.41.bin
             sudo ./sgx_linux_x64_driver_1.41.bin
             if [ $? -ne 0 ]; then
-                echo -e ${RED} "2.0  install sgx_linux_x64_driver_1.41.bin failed" ${NC}  && exit 
+                echo -e ${RED} "2.0  install sgx_linux_x64_driver_1.41.bin failed" ${NC}  && exit 1
             fi
             sudo rm -rf sgx_linux_x64_driver_1.41.bin
 
@@ -125,60 +66,51 @@ function install_sgx_env(){
         fi
     fi
     ## 2.1 queto provider installation
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.1   apt-key add intel-sgx-deb.key' ${NC}
+    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.1   install Intel SGX signing key' ${NC}
     FILE=intel-sgx-deb.key
     if [[ ! -f "$FILE" ]]; then
-        wget --no-check-certificate  https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key
+        wget  https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key
     fi
-    sudo apt-key add intel-sgx-deb.key
-    echo "deb [arch=amd64] https://download.01.org/intel-sgx/sgx_repo/ubuntu $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/intel-sgx.list
-    sudo apt-get update -y 
+    sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/dc-intel-sgx.gpg intel-sgx-deb.key
+    sudo chmod 644 /usr/share/keyrings/dc-intel-sgx.gpg
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/dc-intel-sgx.gpg] https://download.01.org/intel-sgx/sgx_repo/ubuntu $VERSION_CODENAME main" >> "$dc_apt_sources"
+    dc_apt update -y
     if [ $? -ne 0 ]; then
-        echo -e ${RED} "apt-get update failed" ${NC}  && exit 
+        echo -e ${RED} "apt-get update failed" ${NC}  && exit 1
     fi
     sudo rm -rf intel-sgx-deb.key
-    sudo apt-get install -y  libsgx-enclave-common libsgx-dcap-ql 
+    dc_apt install -y  libsgx-enclave-common libsgx-dcap-ql
     ## 2.2 libsgx-dcap-default-qpl installation
     echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.2   download and  install libsgx-dcap-default-qpl' ${NC}
-    sudo apt-get install libsgx-dcap-default-qpl 
+    dc_apt install -y libsgx-dcap-default-qpl
     if [ $? -ne 0 ]; then
-        echo -e ${RED} "2.2   download and  install libsgx-dcap-default-qpl failed" ${NC} && exit 
+        echo -e ${RED} "2.2   download and  install libsgx-dcap-default-qpl failed" ${NC} && exit 1
     fi
-    FILE=/usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so
-    if [[  -f "$FILE" ]]; then
-        sudo rm -rf /usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so
-    fi
-    sudo ln -s /usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so.1 /usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "2.2 create soft link for /usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so  failed: $? " ${NC}  && exit 
-        exit
-    fi
-
-    ## 2.3 config /etc/sgx_default_qcnl.conf
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.3   config /etc/sgx_default_qcnl.conf' ${NC}
-    sudo bash -c 'echo { > /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"pccs_url\": \"https://localhost:8081/sgx/certification/v4/\", >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"use_secure_cert\": false, >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"pccs_api_version\": \"3.1\", >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"retry_times\": 6, >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"retry_delay\": 10, >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"pck_cache_expire_hours\": 168, >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  \"verify_collateral_cache_expire_hours\": 168 >> /etc/sgx_default_qcnl.conf'
-    sudo bash -c 'echo  } >> /etc/sgx_default_qcnl.conf'
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "2.3   config /etc/sgx_default_qcnl.conf failed" ${NC}  && exit 
+    sudo ln -sfn /usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so.1 /usr/lib/x86_64-linux-gnu/libdcap_quoteprov.so
+    if [[ ! -f /etc/sgx_default_qcnl.conf ]]; then
+        cat > /etc/sgx_default_qcnl.conf <<'QCNL'
+{
+  "pccs_url": "https://localhost:8081/sgx/certification/v4/",
+  "use_secure_cert": false,
+  "pccs_api_version": "3.1",
+  "retry_times": 6,
+  "retry_delay": 10,
+  "pck_cache_expire_hours": 168,
+  "verify_collateral_cache_expire_hours": 168
+}
+QCNL
     fi
     ## 2.4  libsgx-enclave-common installation
     echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.4   download and  install libsgx-enclave-common' ${NC}
-    sudo apt-get -y install  --no-install-recommends libsgx-enclave-common 
+    dc_apt -y install  --no-install-recommends libsgx-enclave-common
     if [ $? -ne 0 ]; then
-        echo -e ${RED} "2.4   download and  install libsgx-enclave-common failed" ${NC}  && exit 
+        echo -e ${RED} "2.4   download and  install libsgx-enclave-common failed" ${NC}  && exit 1
     fi
     ## 2.5  libsgx-quote-ex installation
     echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.5   download and  install libsgx-quote-ex' ${NC}
-    sudo apt-get -y install libsgx-quote-ex 
+    dc_apt -y install libsgx-quote-ex
     if [ $? -ne 0 ]; then
-        echo -e ${RED} "2.5   download and  install libsgx-quote-ex failed" ${NC}  && exit 
+        echo -e ${RED} "2.5   download and  install libsgx-quote-ex failed" ${NC}  && exit 1
     fi
   
     if version_lt   $VERSION "5.11.0"; then
@@ -186,14 +118,13 @@ function install_sgx_env(){
         echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.6   check if sgx env init success' ${NC}
         /sbin/modprobe intel_sgx
         if [ $? -ne 0 ]; then
-            echo -e ${RED} "2.6   modprobe intel_sgx failed,please confirm that sgx in the bios has been correctly enabled" ${NC}  && exit 
+            echo -e ${RED} "2.6   modprobe intel_sgx failed,please confirm that sgx in the bios has been correctly enabled" ${NC}  && exit 1
         fi
         echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.6   sgx env init success' ${NC}
     fi
     ## 2.7 Install sgx pck id retrieval tool
     echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.7   download and  install sgx-pck-id-retrieval-tool' ${NC}
-    sudo apt-get -y install sgx-pck-id-retrieval-tool 
-    if [ $? -ne 0 ]; then
+    if ! dc_apt -y install sgx-pck-id-retrieval-tool; then
         echo -e ${RED} "2.7   download and  install sgx-pck-id-retrieval-tool failed" ${NC} 
     else
         echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  2.7   download and  install sgx-pck-id-retrieval-tool success' ${NC}
@@ -208,285 +139,214 @@ function install_sgx_env(){
 
 ## 3.0 docker installation
 function install_docker(){
-    #remove  docker installed by snap, if any.Because snap docker will cause file not exist error when run docker on bind mount
-    sudo snap remove docker
-    #docker_installation
-    if [ ! -x /var/lib/docker ]; then
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.0   INSTALLING docker' ${NC}
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.1   install docker dependencies' ${NC}
-                sudo apt-get install apt-transport-https ca-certificates curl software-properties-common -y
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.2   add docker’s official GPG key' ${NC}
-                curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo apt-key add -
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.3   set up the stable repository' ${NC}
-            sudo add-apt-repository "deb [arch=amd64] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable"	
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.4   update the packages' ${NC}
-            sudo apt-get update -y
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.5   checks install from the Docker repo instead of the default Ubuntu repo' ${NC}
-            sudo apt-cache policy docker-ce 
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.6   installing dcoker through docker-ce' ${NC}
-            sudo apt-get install docker-ce -y 
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.7   installing docker-compose' ${NC}
-            sudo apt-get install docker-compose -y
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.8   adds your username to the docker group'  ${NC}
-            sudo usermod -a -G docker ${USER} 
-            name=$(who am i | awk '{print $1}')
-            sudo usermod -a -G docker $name
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.9   docker successfully installed' ${NC}
-        echo
-        echo
-    else
-       #Determine whether docker compose already exists, if not, install it
-        if ! [ -x "$(command -v docker-compose)" ]; then
-            echo
-            echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.4   update the packages' ${NC}
-                sudo apt-get update -y
-            echo
-            echo
-            echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.7   installing docker-compose' ${NC}
-                sudo apt-get install docker-compose -y
-            echo
-            echo
+    local mirror=https://download.docker.com/linux/ubuntu key_file
+    [[ "$region" != cn ]] || mirror=https://mirrors.aliyun.com/docker-ce/linux/ubuntu
+    if command -v snap >/dev/null 2>&1 && snap list docker >/dev/null 2>&1; then
+        echo 'Snap Docker is unsupported for DC bind mounts; migrate it before installing.' >&2
+        return 1
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        key_file=$(mktemp) || return 1
+        if ! curl -fsSL --connect-timeout 15 --max-time 60 "$mirror/gpg" -o "$key_file"; then
+            rm -f "$key_file"
+            return 1
         fi
-        echo
-        echo
-                echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.9  DOCKER ALREADY INSTALLED'${NC}
-        echo
-        echo
+        gpg --batch --yes --dearmor -o /usr/share/keyrings/dc-docker.gpg "$key_file"
+        rm -f "$key_file"
+        chmod 644 /usr/share/keyrings/dc-docker.gpg
+        printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/dc-docker.gpg] %s %s stable\n' "$mirror" "$VERSION_CODENAME" >> "$dc_apt_sources"
+        dc_apt update
+        dc_apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
     fi
-    #Configure Docker to start on boot with systemd
-    systemctl enable docker.service
-    systemctl enable containerd.service
-    #if docker is not running, start docker
-    if ! systemctl is-active --quiet docker.service; then
-        systemctl start docker.service
-    fi
-   #if containerd is not running, start containerd
-    if ! systemctl is-active --quiet containerd.service; then
-        systemctl start containerd.service
-    fi
+    if ! getent group docker >/dev/null; then groupadd docker; fi
+    usermod -a -G docker "$USERNAME"
+    systemctl enable --now docker.service
 }
 
-
-
-## 3.0 docker installation
 function install_docker_cn(){
-    #remove  docker installed by snap, if any.Because snap docker will cause file not exist error when run docker on bind mount
-    sudo snap remove docker
-    #docker_installation
-    if [ ! -x /var/lib/docker ] || [ ! -x /usr/bin/docker ]; then
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.0   INSTALLING docker' ${NC}
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.1   install docker dependencies' ${NC}
-                sudo apt-get install apt-transport-https ca-certificates curl software-properties-common -y
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.2   add docker’s official GPG key' ${NC}
-                curl -fsSL https://mirrors.aliyun.com/docker-ce/linux/ubuntu/gpg | sudo apt-key add -
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.3   set up the stable repository' ${NC}
-            sudo add-apt-repository "deb [arch=arm64] https://mirrors.aliyun.com/docker-ce/linux/ubuntu $(lsb_release -cs) stable"
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.4   update the packages' ${NC}
-            sudo apt-get update -y
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.5   checks install from the Docker repo instead of the default Ubuntu repo' ${NC}
-            sudo apt-cache policy docker-ce 
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.6   installing dcoker through docker-ce' ${NC}
-            sudo apt-get install docker-ce -y 
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.7   installing docker-compose' ${NC}
-            sudo apt-get install docker-compose -y
-        echo
-        echo
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.8   adds your username to the docker group'  ${NC}
-            sudo usermod -a -G docker ${USER} 
-            name=$(who am i | awk '{print $1}')
-            sudo usermod -a -G docker $name
-        echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.9   docker successfully installed' ${NC}
-        echo
-        echo
-    else
-       #Determine whether docker compose already exists, if not, install it
-        if ! [ -x "$(command -v docker-compose)" ]; then
-            echo
-            echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.4   update the packages' ${NC}
-                sudo apt-get update -y
-            echo
-            echo
-            echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.7   installing docker-compose' ${NC}
-                sudo apt-get install docker-compose -y
-            echo
-            echo
-        fi
-        echo
-        echo
-                echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  3.9  DOCKER ALREADY INSTALLED'${NC}
-        echo
-        echo
-    fi
-    #Configure Docker to start on boot with systemd
-    systemctl enable docker.service
-    systemctl enable containerd.service
-    #if docker is not running, start docker
-    if ! systemctl is-active --quiet docker.service; then
-        systemctl start docker.service
-    fi
-   #if containerd is not running, start containerd
-    if ! systemctl is-active --quiet containerd.service; then
-        systemctl start containerd.service
-    fi
+    install_docker
 }
-
 
 
 newest_docker_tag="latest"
 
 #get docker tag list from ghcr.io
+function valid_docker_tag(){
+    [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+}
+
 function get_docker_newesttag_list(){
-   
-   #get  fake NOOP token from github
-   noop_token=$(curl -s https://ghcr.io/token\?scope\="repository:$1:pull" | jq -r .token)
-   if [ $? -ne 0 ] || [ -z "$noop_token" ] || [ "$noop_token" == "null" ]; then
-        echo -e ${RED} "Failed to get token from ghcr.io" ${NC}
-        newest_docker_tag=$(curl -s https://ghcr.dcnetio.cloud/$1)
-        return
-   fi
-   
-   #get docker tag list and sort by version
-   docker_tag_list=$(curl -s -H "Authorization: Bearer $noop_token" https://ghcr.io/v2/$1/tags/list | jq -r '.tags[]')
-   if [ $? -ne 0 ] || [ -z "$docker_tag_list" ]; then
-        echo -e ${RED} "Failed to get docker tag list from ghcr.io" ${NC}
-        newest_docker_tag=$(curl -s https://ghcr.dcnetio.cloud/$1)
-        return
-   fi
-   
-   #get newest docker tag by sorting version numbers (exclude 'latest', 'dev', etc.)
-   #use numeric sort for each version component to correctly handle versions like 0.0.69 vs 0.0.149
-   newest_docker_tag=$(echo "$docker_tag_list" | grep -E '^v?[0-9]+\.[0-9]+' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1)
-   
-   #fallback to tags.dcnetio.cloud if still empty
-   if [ -z "$newest_docker_tag" ]; then
-       newest_docker_tag=$(curl -s https://ghcr.dcnetio.cloud/$1)
-   fi
-   
-   #final fallback to 'latest' if all methods failed
-   if [ -z "$newest_docker_tag" ]; then
-       newest_docker_tag="latest"
-   fi
+    local repository="$1" token tags candidate
+    newest_docker_tag=latest
+    if [[ "${region:-en}" == cn ]]; then
+        if candidate=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://ghcr.dcnetio.cloud/$repository") && valid_docker_tag "$candidate"; then
+            newest_docker_tag="$candidate"
+            return 0
+        fi
+    fi
+    if token=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://ghcr.io/token?scope=repository:$repository:pull" | jq -er '.token'); then
+        if tags=$(curl -fsSL --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repository/tags/list" | jq -er '.tags[]'); then
+            candidate=$(printf '%s\n' "$tags" | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1) || candidate=''
+            if valid_docker_tag "$candidate"; then
+                newest_docker_tag="$candidate"
+                return 0
+            fi
+        fi
+    fi
+    if candidate=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://ghcr.dcnetio.cloud/$repository") && valid_docker_tag "$candidate"; then
+        newest_docker_tag="$candidate"
+    else
+        echo "Unable to resolve a valid tag for $repository; using latest." >&2
+    fi
 }
 
 
+function read_config_scalar(){
+    awk -v key="$2" -v quote="'" '
+        $0 ~ "^[[:space:]]*" key "[[:space:]]*:" {
+            count++
+            value = $0
+            sub("^[[:space:]]*" key "[[:space:]]*:[[:space:]]*", "", value)
+            if (substr(value, 1, 1) == "\"" || substr(value, 1, 1) == quote) {
+                delimiter = substr(value, 1, 1)
+                value = substr(value, 2)
+                closing = index(value, delimiter)
+                if (!closing) { invalid = 1; next }
+                suffix = substr(value, closing + 1)
+                if (suffix !~ /^[[:space:]]*(#.*)?$/) { invalid = 1; next }
+                value = substr(value, 1, closing - 1)
+            } else {
+                sub(/[[:space:]]+#.*$/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+            }
+            if (value == "" || value ~ /[[:space:]"\047\\]/) invalid = 1
+            result = value
+        }
+        END {
+            if (count > 1 || invalid) exit 1
+            if (count == 1) print result
+        }
+    ' "$1"
+}
 
+function pull_existing_images(){
+    local config_file="$1/manage_config.yaml" field image component repository reference
+    component='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+    repository="(([a-z0-9]+([.-][a-z0-9]+)*)(:[0-9]+)?/)?${component}(/${component})*"
+    reference="^${repository}(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?(@sha256:[a-fA-F0-9]{64})?$"
+    for field in pccsImage chainImage upgradeImage nodeImage teeReportServerImage; do
+        image=$(read_config_scalar "$config_file" "$field") || return 1
+        if [[ -z "$image" && "$field" == teeReportServerImage ]]; then continue; fi
+        if [[ ! "$image" =~ $reference ]]; then
+            echo "Invalid $field in $config_file; correct the Docker image reference before retrying." >&2
+            return 1
+        fi
+    done
+    for field in pccsImage chainImage upgradeImage nodeImage teeReportServerImage; do
+        image=$(read_config_scalar "$config_file" "$field") || return 1
+        [[ -n "$image" ]] || continue
+        docker pull "$image" || return 1
+    done
+    pull_configured_badger_image "$1"
+}
 
-## 4.0 Download docker image
+function pull_configured_badger_image(){
+    local config_file="$1/manage_config.yaml" enabled mode
+    if ! enabled=$(read_config_scalar "$config_file" badgerServiceEnabled); then
+        echo "Invalid or ambiguous badgerServiceEnabled in $config_file" >&2
+        return 1
+    fi
+    case "$enabled" in
+        ""|false) return 0 ;;
+        true) ;;
+        *) echo "badgerServiceEnabled must be true or false" >&2; return 1 ;;
+    esac
+    if ! mode=$(read_config_scalar "$config_file" badgerServiceMode); then
+        echo "Invalid or ambiguous badgerServiceMode in $config_file" >&2
+        return 1
+    fi
+    case "$mode" in
+        ""|auto|tee|native) pull_badger_image_field "$config_file" badgerServiceImage ;;
+        *) echo "badgerServiceMode must be auto, tee or native" >&2; return 1 ;;
+    esac
+}
+
+function pull_badger_image_field(){
+    local config_file="$1" field="$2" image repository component reference
+    if ! image=$(read_config_scalar "$config_file" "$field"); then
+        echo "Invalid or ambiguous $field in $config_file" >&2
+        return 1
+    fi
+    component='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+    repository="(([a-z0-9]+([.-][a-z0-9]+)*)(:[0-9]+)?/)?${component}(/${component})*"
+    reference="^${repository}(:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?(@sha256:[a-fA-F0-9]{64})?$"
+    if [[ ! "$image" =~ $reference ]]; then
+        echo "$field must be a valid Docker reference" >&2
+        return 1
+    fi
+    if [[ "$image" != *@sha256:* ]]; then
+        case "${image##*/}" in
+            *:latest|*:*:*) echo "$field requires an explicit pin tag or digest; latest is disabled" >&2; return 1 ;;
+            *:*) ;;
+            *) echo "$field requires an explicit pin tag or digest" >&2; return 1 ;;
+        esac
+    fi
+    if ! docker pull "$image"; then
+        echo "Failed to pull configured Badger Service image: $image" >&2
+        return 1
+    fi
+}
+
+function set_config_scalar(){
+    local config_file="$1" key="$2" value="$3" temporary
+    temporary=$(mktemp "$config_file.XXXXXXXX") || return 1
+    if ! awk -v key="$key" -v value="$value" '
+        $0 ~ "^" key "[[:space:]]*:" { if (!seen++) print key ": " value; next }
+        { print }
+        END { if (!seen) print key ": " value }
+    ' "$config_file" > "$temporary"; then
+        rm -f "$temporary"
+        return 1
+    fi
+    cat "$temporary" > "$config_file" || { rm -f "$temporary"; return 1; }
+    rm -f "$temporary"
+}
+
+function install_regional_images(){
+    local config_dir="$1" image_registry="$2" field name image staged
+    staged=$(mktemp -d "$config_dir/.images.XXXXXXXX") || return 1
+    cp "$config_dir/manage_config.yaml" "$staged/manage_config.yaml"
+    for name in pccs dcchain dcupgrade dcstorage dcteereportserver; do
+        case "$name" in
+            pccs) field=pccsImage ;;
+            dcchain) field=chainImage ;;
+            dcupgrade) field=upgradeImage ;;
+            dcstorage) field=nodeImage ;;
+            dcteereportserver) field=teeReportServerImage ;;
+        esac
+        get_docker_newesttag_list "dcnetio/$name"
+        image="$image_registry/$name:$newest_docker_tag"
+        if ! docker pull "$image" || ! set_config_scalar "$staged/manage_config.yaml" "$field" "$image"; then
+            echo "Failed to prepare $name; configuration unchanged." >&2
+            rm -rf "$staged"
+            return 1
+        fi
+    done
+    if ! pull_configured_badger_image "$staged"; then
+        rm -rf "$staged"
+        return 1
+    fi
+    if ! cat "$staged/manage_config.yaml" > "$config_dir/manage_config.yaml"; then
+        rm -rf "$staged"
+        return 1
+    fi
+    rm -rf "$staged"
+}
+
 function install_docker_images(){
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.0   get dcnetio/pccs newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/pccs
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  4.1   pull image from ghcr.io/dcnetio/pccs:${newest_docker_tag}" ${NC}
-    echo
-    docker pull ghcr.io/dcnetio/pccs:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.2   pull image from ghcr.io/dcnetio/pccs failed" ${NC}  && exit
-    fi
-    sudo sed -i "s/pccsImage:.*/pccsImage: ghcr.io\/dcnetio\/pccs:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.3   get dcnetio/dcchain newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/dcchain
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  4.4   pull image from ghcr.io/dcnetio/dcchain:${newest_docker_tag}" ${NC}
-    echo
-    docker pull ghcr.io/dcnetio/dcchain:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.5   pull image from ghcr.io/dcnetio/dcchain failed" ${NC}  && exit 
-    fi
-    sudo sed -i "s/chainImage:.*/chainImage: ghcr.io\/dcnetio\/dcchain:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.6   get dcnetio/dcupgrade newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/dcupgrade
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  4.7   pull image from ghcr.io/dcnetio/dcupgrade:${newest_docker_tag}" ${NC}
-    echo
-    docker pull ghcr.io/dcnetio/dcupgrade:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.8   pull image from ghcr.io/dcnetio/dcupgrade failed" ${NC}  && exit 
-    fi
-    sudo sed -i "s/upgradeImage:.*/upgradeImage: ghcr.io\/dcnetio\/dcupgrade:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.9   get dcnetio/dcstorage newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/dcstorage
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  5.0   pull image from ghcr.io/dcnetio/dcstorage:${newest_docker_tag}" ${NC}
-    echo
-    docker pull ghcr.io/dcnetio/dcstorage:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.3   pull image from ghcr.io/dcnetio/dcstorage failed" ${NC}  && exit 
-    fi
-    sudo sed -i "s/nodeImage:.*/nodeImage: ghcr.io\/dcnetio\/dcstorage:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-
+    install_regional_images "$1" ghcr.io/dcnetio
 }
 
-
-## 4.0-cn Download docker image from registry.cn-hangzhou.aliyuncs.com/dcproxy
 function install_docker_images_cn(){
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.0   get dcnetio/pccs newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/pccs
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  4.1   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/pccs:${newest_docker_tag}" ${NC}
-    echo
-    docker pull registry.cn-hangzhou.aliyuncs.com/dcproxy/pccs:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.2   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/pccs failed" ${NC}  && exit
-    fi
-    sudo sed -i "s/pccsImage:.*/pccsImage: registry.cn-hangzhou.aliyuncs.com\/dcproxy\/pccs:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.3   get dcnetio/dcchain newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/dcchain
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  4.4   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/dcchain:${newest_docker_tag}" ${NC}
-    echo
-    docker pull registry.cn-hangzhou.aliyuncs.com/dcproxy/dcchain:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.5   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/dcchain failed" ${NC}  && exit 
-    fi
-    sudo sed -i "s/chainImage:.*/chainImage: registry.cn-hangzhou.aliyuncs.com\/dcproxy\/dcchain:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.6   get dcnetio/dcupgrade newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/dcupgrade
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  4.7   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/dcupgrade:${newest_docker_tag}" ${NC}
-    echo
-    docker pull registry.cn-hangzhou.aliyuncs.com/dcproxy/dcupgrade:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.8   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/dcupgrade failed" ${NC}  && exit 
-    fi
-    sudo sed -i "s/upgradeImage:.*/upgradeImage: registry.cn-hangzhou.aliyuncs.com\/dcproxy\/dcupgrade:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') '>>  4.9   get dcnetio/dcstorage newest tag' ${NC}
-    get_docker_newesttag_list dcnetio/dcstorage
-    echo -e ${GREEN} $(date '+%Y-%m-%d %H:%M:%S') ">>  5.0   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/dcstorage:${newest_docker_tag}" ${NC}
-    echo
-    docker pull registry.cn-hangzhou.aliyuncs.com/dcproxy/dcstorage:$newest_docker_tag
-    if [ $? -ne 0 ]; then
-        echo -e ${RED} "4.3   pull image from registry.cn-hangzhou.aliyuncs.com/dcproxy/dcstorage failed" ${NC}  && exit 
-    fi
-    sudo sed -i "s/nodeImage:.*/nodeImage: registry.cn-hangzhou.aliyuncs.com\/dcproxy\/dcstorage:${newest_docker_tag}/" $1/manage_config.yaml
-    echo
-
+    install_regional_images "$1" registry.cn-hangzhou.aliyuncs.com/dcproxy
 }
-
-
-
-
-

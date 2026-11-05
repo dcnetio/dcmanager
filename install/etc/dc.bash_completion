@@ -12,19 +12,19 @@ _dc()
     if [ $COMP_CWORD -eq 2 ]; then
         case "$prev" in
             start)
-                COMPREPLY=($(compgen -W "storage chain pccs all" -- $cur))
+                COMPREPLY=($(compgen -W "storage badger chain pccs all" -- $cur))
                 return 0
                 ;;
             stop)
-                COMPREPLY=($(compgen -W "storage chain pccs all" -- $cur))
+                COMPREPLY=($(compgen -W "storage badger chain pccs all" -- $cur))
                 return 0
                 ;;
             status)
-                COMPREPLY=($(compgen -W "storage chain all" -- $cur))
+                COMPREPLY=($(compgen -W "storage badger chain pccs all" -- $cur))
                 return 0
                 ;;
             log)
-                COMPREPLY=($(compgen -W "storage chain pccs upgrade" -- $cur))
+                COMPREPLY=($(compgen -W "storage badger chain pccs upgrade" -- $cur))
                 return 0
                 ;;
         esac

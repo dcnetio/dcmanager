@@ -1,6 +1,9 @@
 #!/bin/bash
 
-localbasedir=$(cd `dirname $0`;pwd)
+set -Ee -o pipefail
+trap 'echo "Installation failed at line $LINENO; fix the reported error and rerun. Any stopped dc.service remains stopped; configuration snapshots are under /opt/dcnetio/config-backup.*." >&2' ERR
+
+localbasedir=$(cd "$(dirname "$0")" && pwd)
 localscriptdir=$localbasedir/scripts
 localbindir=$localbasedir/bin
 installdir=/opt/dcnetio
@@ -9,148 +12,119 @@ installetcdir=$installdir/etc
 datadir=$installdir/data
 disksdir=$installdir/disks
 uninstallscript=$localscriptdir/uninstall.sh
-source $localscriptdir/init.sh
+source "$localscriptdir/init.sh"
 region="en"
 
-USERNAME=$(getent passwd `who` | head -n 1 | cut -d : -f 1)
-help()
-{
-cat << EOF
-Usage:
-    --registry {cn|en}       use registry to accelerate apt-get install  in some areas
-EOF
-exit 0
+help() {
+    echo 'Usage: sudo ./install.sh [--registry cn|en] [--overwrite-config]'
 }
-
-
-
-if [ $(id -u) -ne 0 ]; then
-    echo -e ${RED} "Please run with sudo!" ${NC} && exit 
-fi
-
-# create usr dcnetio that be locked out of logging in
-if [ ! -d /home/dcnetio ]; then
-    sudo useradd -m -s /bin/bash dcnetio
-    sudo passwd -l dcnetio
-fi
-
-# create usrgroup dcnetio, and add usr dcnetio to it
-if [ ! $(getent group dcnetio) ]; then
-    sudo groupadd dcnetio
-    sudo usermod -a -G dcnetio dcnetio
-fi
-
-# add current usr to dcnetio group
-sudo usermod -a -G dcnetio $USERNAME
-
-
-
-
-while true ; do
+overwrite_config=false
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --registry)
-            if [ x"$2" == x"" ] || [[ x"$2" != x"cn" && x"$2" != x"en" ]]; then
-                help
-            fi
-            region=$2
-            shift 2
-            break ;;
-        --help)
-            help
-            break ;;
-        *)
-            echo -e ${GREEN} "如果安装速度很慢，尝试使用 'sudo ./install.sh --registry cn' 命令来加快安装速度" ${NC}
-            break;
-            ;;
+            [[ "$2" == cn || "$2" == en ]] || { help; exit 1; }
+            region="$2"; shift 2 ;;
+        --overwrite-config) overwrite_config=true; shift ;;
+        --help|-h) help; exit 0 ;;
+        *) help; exit 1 ;;
     esac
 done
-
-
+if [[ $(id -u) -ne 0 ]]; then
+    echo 'Please run with sudo!' >&2
+    exit 1
+fi
+source /etc/os-release
+if [[ "$ID" != ubuntu || -z "$VERSION_CODENAME" || "$(uname -m)" != x86_64 ]]; then
+    echo 'This installer requires Ubuntu amd64.' >&2
+    exit 1
+fi
+USERNAME="${SUDO_USER:-$(id -un)}"
+getent passwd "$USERNAME" >/dev/null
+if ! getent group dcnetio >/dev/null; then groupadd dcnetio; fi
+if ! id dcnetio >/dev/null 2>&1; then
+    useradd -m -g dcnetio -s /bin/bash dcnetio
+    passwd -l dcnetio
+fi
+usermod -a -G dcnetio dcnetio
+usermod -a -G dcnetio "$USERNAME"
 
 BEGINTIME=$(date "+%Y-%m-%d %H:%M:%S")
 echo $BEGINTIME '>>  start dc  node install...'
-#set needrestart
-sed -i "/#\$nrconf{restart} = 'i';/s/.*/\$nrconf{restart} = 'a';/" /etc/needrestart/needrestart.conf
-result=$(sudo cat /etc/sudoers |grep $USERNAME| grep 'ALL=(ALL:ALL)')
-if [[ $result = "" ]]; then
-    sudo chmod +w /etc/sudoers
-    sudo echo $USERNAME "     ALL=(ALL:ALL) ALL" >> /etc/sudoers
-    sudo chmod -w /etc/sudoers
+if [[ -f /etc/needrestart/needrestart.conf ]]; then
+    sed -i "/#\$nrconf{restart} = 'i';/s/.*/\$nrconf{restart} = 'a';/" /etc/needrestart/needrestart.conf
 fi
-
-sudo cat  /etc/sudoers | grep $USERNAME
-if [ ! -d $installdir ]; then
-    sudo mkdir -p $installdir
+if [[ -e /usr/bin/dc && ! -L /usr/bin/dc ]]; then
+    echo '/usr/bin/dc is an existing regular file; move it before installing.' >&2
+    exit 1
 fi
-if [ ! -d $installbindir ]; then
-    sudo mkdir -p $installbindir
+[[ -f "$localbindir/dc" ]] || { echo 'Missing packaged dc binary.' >&2; exit 1; }
+install -d -m 755 "$installetcdir"
+exec 9>"$installdir/.install.lock"
+flock -n 9 || { echo 'Another installation or uninstall is running.' >&2; exit 1; }
+dc_apt_sources="$installetcdir/install-apt.list"
+prepare_install_sources "$region" "$VERSION_CODENAME" amd64 "$dc_apt_sources"
+install_base_depenencies "$region"
+install -d -m 775 "$installbindir" "$datadir" "$disksdir"
+# Existing managers must not reconcile containers while configuration is replaced.
+if systemctl is-active --quiet dc.service; then
+    systemctl stop dc.service
 fi
-if [ ! -d $installetcdir ]; then
-    sudo mkdir -p $installetcdir
-fi
-if [ ! -d $datadir ]; then
-    sudo mkdir -p $datadir
-fi
-if [ ! -d $disksdir ]; then
-    sudo mkdir -p $disksdir
-fi
-if [ ! -f $installdir/log ]; then
-    sudo touch $installdir/log
-fi
-sudo cp -rf $localbindir/* $installbindir
-sudo cp -rf $uninstallscript $installbindir
-# Determine whether it is the first installation. If it is the first installation, you need to copy the configuration file.
-if [  -f $installetcdir/manage_config.yaml ]; then
-    # Ask the user if they need to overwrite the configuration file
-    read -p "Do you want to overwrite the configuration file? [y/n] " answer
-    if [ $answer = "y" ]; then
-        sudo cp -rf $localbasedir/etc/* $installetcdir
+exec 8>>"$datadir/.lifecycle.lock"
+flock -x 8
+backup_dir=$(mktemp -d "$installdir/config-backup.XXXXXXXX")
+cp -a "$installetcdir/." "$backup_dir/"
+echo "Configuration snapshot: $backup_dir"
+preserve_config=false
+if [[ -f "$installetcdir/manage_config.yaml" ]]; then
+    if [[ "$overwrite_config" == true ]]; then
+        echo "Existing configuration backed up to $backup_dir"
+        cp -rf "$localbasedir/etc/." "$installetcdir/"
     else
-        sudo cp -rf $localbasedir/etc/dc.bash_completion $installetcdir
-        sudo cp -rf $localbasedir/etc/dc.service $installetcdir
+        preserve_config=true
+        echo 'Keeping existing configuration and image references (use --overwrite-config to replace them with a backup).'
+        cp -f "$localbasedir/etc/dc.bash_completion" "$localbasedir/etc/dc.service" "$installetcdir/"
     fi
 else
-    sudo cp -rf $localbasedir/etc/* $installetcdir
+    cp -rf "$localbasedir/etc/." "$installetcdir/"
+fi
+if [[ "$preserve_config" == false ]]; then
+    sed -i "s/^registry:.*/registry: $region/" "$installetcdir/manage_config.yaml"
 fi
 
-
-#set image registry
-if [ $region  = "cn" ]; then
-    sudo rm /etc/apt/sources.list.d/archive_uri-https_download_docker_com_linux_ubuntu-jammy.list
-    sudo sed -i "s/registry:.*/registry: cn/" $installetcdir/manage_config.yaml
-else
-    sudo sed -i "s/registry:.*/registry: en/" $installetcdir/manage_config.yaml
-fi
-   
-sudo chmod +x $installbindir/*
-sudo ln -s $installbindir/dc   /usr/bin/dc
-
-
-
-install_base_depenencies $region
 install_sgx_env
 
-if [ $region = "cn" ]; then
-    install_docker_cn
-    install_docker_images_cn $installetcdir
+install_docker
+if [[ "$preserve_config" == true ]]; then
+    pull_existing_images "$installetcdir"
+elif [[ "$region" == cn ]]; then
+    install_docker_images_cn "$installetcdir"
 else
-    install_docker
-    install_docker_images  $installetcdir
+    install_docker_images "$installetcdir"
 fi
+# Replace the executable only after dependency and image preparation succeeds.
+install -m 755 "$localbindir/dc" "$installbindir/dc.new"
+mv -f "$installbindir/dc.new" "$installbindir/dc"
+install -m 755 "$uninstallscript" "$installbindir/uninstall.sh"
+ln -sfn "$installbindir/dc" /usr/bin/dc
 #set command completion
-sudo cp $installetcdir/dc.bash_completion /etc/bash_completion.d/dc
+sudo mkdir -p /etc/bash_completion.d
+sudo cp "$installetcdir/dc.bash_completion" /etc/bash_completion.d/dc
 sudo chmod +x /etc/bash_completion.d/dc
 #set systemd service
 sudo cp $installetcdir/dc.service /etc/systemd/system/dc.service
 sudo chmod +x /etc/systemd/system/dc.service
 sudo systemctl daemon-reload
 sudo systemctl enable dc.service
-sudo systemctl start dc.service
 
-# change the owner of the installdir to dcnetio
-sudo chown -R dcnetio:dcnetio $installdir
-# change the permission of the installdir to 775
-sudo chmod 775 $installdir -R
+sudo chown dcnetio:dcnetio "$installdir" "$datadir" "$disksdir"
+sudo chown -R dcnetio:dcnetio "$installetcdir"
+sudo chmod 775 "$installdir" "$datadir" "$disksdir"
+sudo chmod 750 "$installetcdir"
+sudo chmod 640 "$installetcdir/"*.yaml
+flock -u 8
+exec 8>&-
+sudo systemctl restart dc.service
+sudo systemctl is-active --quiet dc.service
 ENDTIME=$(date "+%Y-%m-%d %H:%M:%S")
 echo $ENDTIME '>>  end dc  node install...'
 start_seconds=$(date --date="$BEGINTIME" +%s);

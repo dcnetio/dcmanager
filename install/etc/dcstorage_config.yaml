@@ -20,4 +20,9 @@ addrs:
   relayIpfsAddresses:
   chainUrl: ws://127.0.0.1:9944
 teeFlag: true
-dbrestore: true #Do you need to start the data recovery mode? In this mode, badgerdb.truncate is set to true. Some data may be deleted to restore the stored data.
+dbrestore: false #Only enable after taking a snapshot and confirming value-log damage.
+badgerService:
+  enabled: false #Enable together with badgerServiceEnabled in manage_config.yaml after migration validation.
+  mode: tee
+  socket: /run/dcnet/badger-service.sock
+  ipfslitePath: /opt/dcnetio/disks/ipfslite

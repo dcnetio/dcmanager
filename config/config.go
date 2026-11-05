@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 
 	yaml "gopkg.in/yaml.v2"
@@ -25,6 +24,7 @@ var GetVersion = func() (verStr string) {
 }()
 
 const Config_file_path = "/opt/dcnetio/etc/manage_config.yaml"
+const defaultTeeReportServerImage = "ghcr.io/dcnetio/dcteereportserver:0.1.2"
 const CommitBasePubkey = "bl3kr5jjklu2iijnmyhz7cy5lz3h5xhrlp7sim54bjhc4v3ztzfdq" //The pubkey used by the technical committee to release the upgraded version of dcstorage
 // Node related program version information
 type DcProgram struct {
@@ -44,8 +44,11 @@ var RunningConfig = &DcManageConfig{
 	PccsKey:              "",   //Subscription key for intel pccs service
 	ChainImage:           "ghcr.io/dcnetio/dcchain:latest",
 	NodeImage:            "ghcr.io/dcnetio/dcstorage:latest",
+	BadgerServiceEnabled: false,
+	BadgerServiceImage:   "ghcr.io/dcnetio/badger-service:latest",
+	BadgerServiceMode:    "auto",
 	UpgradeImage:         "ghcr.io/dcnetio/dcupgrade:latest",
-	TeeReportServerImage: "ghcr.io/dcnetio/dcteereportserver:0.1.2",
+	TeeReportServerImage: defaultTeeReportServerImage,
 	PccsImage:            "ghcr.io/dcnetio/pccs:latest",
 	Registry:             "ghcr.io/dcnetio",
 	ChainBootNode:        "",
@@ -68,6 +71,9 @@ type DcManageConfig struct {
 	PccsKey              string    `yaml:"pccsKey"`
 	ChainImage           string    `yaml:"chainImage"`
 	NodeImage            string    `yaml:"nodeImage"`
+	BadgerServiceEnabled bool      `yaml:"badgerServiceEnabled"`
+	BadgerServiceImage   string    `yaml:"badgerServiceImage"`
+	BadgerServiceMode    string    `yaml:"badgerServiceMode"`
 	UpgradeImage         string    `yaml:"upgradeImage"`
 	TeeReportServerImage string    `yaml:"teeReportServerImage"`
 	PccsImage            string    `yaml:"pccsImage"`
@@ -78,16 +84,27 @@ type DcManageConfig struct {
 }
 
 func ReadConfig() (*DcManageConfig, error) {
-	yamlFile, err := os.ReadFile(Config_file_path)
+	return ReadConfigFrom(Config_file_path)
+}
+
+func ReadConfigFrom(path string) (*DcManageConfig, error) {
+	yamlFile, err := os.ReadFile(path)
 	if err != nil {
-		log.Fatalf("yamlFile.Get err #%v ", err)
-		return nil, err
+		return nil, fmt.Errorf("read manager config %q: %w", path, err)
 	}
 	localconfig := &DcManageConfig{}
 	err = yaml.Unmarshal(yamlFile, localconfig)
 	if err != nil {
-		log.Fatalf("Unmarshal: %v", err)
-		return nil, err
+		return nil, fmt.Errorf("parse manager config %q: %w", path, err)
+	}
+	if localconfig.TeeReportServerImage == "" {
+		localconfig.TeeReportServerImage = defaultTeeReportServerImage
+	}
+	if localconfig.BadgerServiceMode == "" {
+		localconfig.BadgerServiceMode = "auto"
+	}
+	if localconfig.BadgerServiceMode != "auto" && localconfig.BadgerServiceMode != "tee" && localconfig.BadgerServiceMode != "native" {
+		return nil, fmt.Errorf("badgerServiceMode must be auto, tee or native")
 	}
 
 	return localconfig, nil
@@ -96,13 +113,11 @@ func ReadConfig() (*DcManageConfig, error) {
 func SaveConfig(config *DcManageConfig) (err error) {
 	fileBytes, err := yaml.Marshal(config)
 	if err != nil {
-		log.Fatalf("Marshal: %v", err)
-		return err
+		return fmt.Errorf("marshal manager config: %w", err)
 	}
 	err = os.WriteFile(Config_file_path, fileBytes, os.ModePerm)
 	if err != nil {
-		log.Fatalf("yamlFile.Save err #%v ", err)
-		return err
+		return fmt.Errorf("write manager config %q: %w", Config_file_path, err)
 	}
 
 	return nil

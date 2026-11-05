@@ -8,13 +8,18 @@ jobs:
     name: Build
     runs-on: ubuntu-22.04
     steps:
-      - name: Set up Go
-        uses: actions/setup-go@v3
-        with:
-          go-version: 1.21.x
       - uses: actions/checkout@v3
         with:
           fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@v3
+        with:
+          go-version-file: go.mod
+      - name: Validate installer and maintenance tests
+        run: |
+          bash install/scripts/tests/safety_test.sh
+          bash install/scripts/tests/install_test.sh
+          go test ./command ./config ./util ./dc
       - id: version
         name: Determine version
         run: echo "version=$(jq -r .version config/version.json)" >> $GITHUB_OUTPUT

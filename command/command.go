@@ -55,23 +55,27 @@ func ShowHelp() {
 	fmt.Println("usage:  dc command [options]")
 	fmt.Println("commands:")
 	fmt.Println(" config                                  start config chainmode")
-	fmt.Println(" start {storage|chain|pccs|all}          start service with service_name")
+	fmt.Println(" start {storage|badger|chain|pccs|all}   start service with service_name")
 	fmt.Println("                                         \"storage\": start dcstorage service")
+	fmt.Println("                                         \"badger\": start Badger Service")
 	fmt.Println("                                         \"chain\": start dcchain service")
 	fmt.Println("                                         \"pccs\": start local pccs service")
 	fmt.Println("                                         \"all\": start dcstorage and dcchain service")
-	fmt.Println(" stop {storage|chain|pccs|all}           stop service  with service_name")
+	fmt.Println(" stop {storage|badger|chain|pccs|all}    stop service with service_name")
 	fmt.Println("                                         \"storage\": stop dcstorage service")
+	fmt.Println("                                         \"badger\": stop dcstorage, then Badger Service")
 	fmt.Println("                                         \"chain\": stop dcchain service")
 	fmt.Println("                                         \"pccs\": stop local pccs service")
 	fmt.Println("                                         \"all\": stop dcstorage and dcchain service")
-	fmt.Println(" status {storage|chain|pccs|all}         check dc daemon status and  service status")
+	fmt.Println(" status {storage|badger|chain|pccs|all}  check dc daemon status and service status")
 	fmt.Println("                                         \"storage\": check dcstorage service status")
+	fmt.Println("                                         \"badger\": check Badger Service status")
 	fmt.Println("                                         \"chain\": check dcchain service status")
 	fmt.Println("                                         \"pccs\": check local pccs service status")
 	fmt.Println("                                         \"all\": check dcstorage and dcchain service status")
-	fmt.Println(" log  {storage|chain|upgrade|pccs} [num] show running service logs last \"num\" lines")
+	fmt.Println(" log {storage|badger|chain|upgrade|pccs} [num] show service logs")
 	fmt.Println("                                         \"storage\":  show dcstorage container running log")
+	fmt.Println("                                         \"badger\": show Badger Service container log")
 	fmt.Println("                                         \"chain\":  show dcchain container running log")
 	fmt.Println("                                         \"upgrade\":  show dcupgrade container running log")
 	fmt.Println("                                         \"pccs\":  show local pccs  running log")
@@ -182,30 +186,49 @@ func StartCommandDeal() {
 	}
 	switch os.Args[2] {
 	case "storage":
-		err := startDcStorageNode()
+		err := storageLifecycle("start", startDcStorageNodeLocked)
 		if err == nil {
-			setDcnodeCmdState("start")
 			showContainerLog(nodeContainerName, 100)
 		} else {
 			log.Error(err)
 		}
 
+	case "badger":
+		if !config.RunningConfig.BadgerServiceEnabled {
+			log.Error("Badger Service is disabled; enable it in both manage_config.yaml and dcstorage_config.yaml first")
+			return
+		}
+		err := withLifecycleLock(lifecycleLockPath, func() error {
+			if err := startBadgerServiceInDocker(); err != nil {
+				return err
+			}
+			return reconcileBadgerServiceInstanceLocked()
+		})
+		if err == nil {
+			showContainerLog(badgerServiceContainerName, 100)
+		} else {
+			log.Error(err)
+		}
+
 	case "chain":
-		err := startDcChain()
+		err := withLifecycleLock(lifecycleLockPath, startDcChain)
 		if err == nil {
 			showContainerLog(chainContainerName, 100)
 		}
 	case "pccs":
-		err := runPccsInDocker()
+		err := withLifecycleLock(lifecycleLockPath, runPccsInDocker)
 		if err == nil {
 			showContainerLog(pccsContainerName, 100)
 		}
 
 	case "all":
-		startDcChain()
-		err := startDcStorageNode()
+		err := storageLifecycle("start", func() error {
+			if err := startDcChain(); err != nil {
+				return err
+			}
+			return startDcStorageNodeLocked()
+		})
 		if err == nil {
-			setDcnodeCmdState("start")
 			showContainerLog(nodeContainerName, 100)
 		} else {
 			log.Error(err)
@@ -224,20 +247,66 @@ func StopCommandDeal() {
 	}
 	switch os.Args[2] {
 	case "storage":
-		setDcnodeCmdState("stop")
-		stopDcnodeInDocker()
+		if err := stopStorageAndBadger(); err != nil {
+			log.Error(err)
+		}
+	case "badger":
+		// A running dcstorage must never be left with its persistence service
+		// intentionally stopped underneath it.
+		if err := stopStorageAndBadger(); err != nil {
+			log.Error(err)
+		}
 	case "chain":
-		stopDcchainInDocker()
+		if err := withLifecycleLock(lifecycleLockPath, func() error {
+			return util.StopContainer(context.Background(), chainContainerName, 60)
+		}); err != nil {
+			log.Error(err)
+		}
 	case "pccs":
-		stopPccsInDocker()
+		if err := withLifecycleLock(lifecycleLockPath, func() error {
+			return util.StopContainer(context.Background(), pccsContainerName, 10)
+		}); err != nil {
+			log.Error(err)
+		}
 	case "all":
-		setDcnodeCmdState("stop")
-		stopDcnodeInDocker()
-		stopDcchainInDocker()
-		stopPccsInDocker()
+		if err := storageLifecycle("stop", func() error {
+			if err := stopStorageAndBadgerLocked(); err != nil {
+				return err
+			}
+			if err := util.StopContainer(context.Background(), chainContainerName, 60); err != nil {
+				return err
+			}
+			return util.StopContainer(context.Background(), pccsContainerName, 10)
+		}); err != nil {
+			log.Error(err)
+		}
 	default:
 		ShowHelp()
 	}
+}
+
+func stopStorageAndBadger() error {
+	return storageLifecycle("stop", stopStorageAndBadgerLocked)
+}
+
+func stopStorageAndBadgerLocked() error {
+	if err := stopStorageAndBadgerWith(func() error { return nil }, stopDcnodeInDocker, stopBadgerServiceInDocker); err != nil {
+		return err
+	}
+	return util.StopContainer(context.Background(), upgradeContainerName, 10)
+}
+
+func stopStorageAndBadgerWith(writeDesiredState, stopNode, stopBadger func() error) error {
+	if err := writeDesiredState(); err != nil {
+		return fmt.Errorf("write dcstorage desired state: %w", err)
+	}
+	if err := stopNode(); err != nil {
+		return fmt.Errorf("stop dcstorage: %w", err)
+	}
+	if err := stopBadger(); err != nil {
+		return fmt.Errorf("stop Badger Service: %w", err)
+	}
+	return nil
 }
 
 // Get the running status of the program
@@ -256,6 +325,9 @@ func StatusCommandDeal() {
 	case "storage":
 		nodeStatus, _ := checkDcnodeStatus()
 		fmt.Println("dcstorage status:", statusToString(nodeStatus))
+	case "badger":
+		badgerStatus, _ := checkBadgerServiceStatus()
+		fmt.Println("badger-service status:", statusToString(badgerStatus))
 	case "chain":
 		chainStatus, _ := checkDcchainStatus()
 		fmt.Println("dcchain status:", statusToString(chainStatus))
@@ -265,6 +337,8 @@ func StatusCommandDeal() {
 	case "all":
 		nodeStatus, _ := checkDcnodeStatus()
 		fmt.Println("dcstorage status:", statusToString(nodeStatus))
+		badgerStatus, _ := checkBadgerServiceStatus()
+		fmt.Println("badger-service status:", statusToString(badgerStatus))
 		chainStatus, _ := checkDcchainStatus()
 		fmt.Println("dcchain status:", statusToString(chainStatus))
 		pccsStatus, _ := checkPccsStatus()
@@ -295,6 +369,8 @@ func LogCommandDeal() { //
 	switch os.Args[2] {
 	case "storage":
 		showContainerLog(nodeContainerName, tnum)
+	case "badger":
+		showContainerLog(badgerServiceContainerName, tnum)
 	case "chain":
 		showContainerLog(chainContainerName, tnum)
 	case "upgrade":
@@ -512,49 +588,13 @@ func PccsApiKeyCommandDeal() {
 }
 
 // Get the running status of dcstorage
-func checkDcnodeStatus() (status bool, err error) {
-	status = false
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		return
-	}
-	defer cli.Close()
-	containerId, err := findContainerIdByName(nodeContainerName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "find container:%s id error: %v\n", nodeContainerName, err)
-		return
-	}
-	//Check whether the dcstorage container exists
-	resp, err := cli.ContainerInspect(context.Background(), containerId)
-	if err != nil {
-		return
-	} else if resp.State.Running {
-		status = true
-	}
-	return
+func checkDcnodeStatus() (bool, error) {
+	return checkContainerRunning(nodeContainerName)
 }
 
 // Get the running status of dcchain
-func checkDcchainStatus() (status bool, err error) {
-	status = false
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		return
-	}
-	defer cli.Close()
-	containerId, err := findContainerIdByName(chainContainerName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "find container:%s id error: %v\n", chainContainerName, err)
-		return
-	}
-	//Check whether the dcchain container exists
-	resp, err := cli.ContainerInspect(context.Background(), containerId)
-	if err != nil {
-		return
-	} else if resp.State.Running {
-		status = true
-	}
-	return
+func checkDcchainStatus() (bool, error) {
+	return checkContainerRunning(chainContainerName)
 }
 
 // Get the running status of dcmanager
@@ -608,30 +648,8 @@ func setDcnodeCmdState(state string) (err error) {
 }
 
 // Get the running status of pccs
-func checkPccsStatus() (status bool, err error) {
-	status = false
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		return
-	}
-	defer cli.Close()
-	containerId, err := findContainerIdByName(pccsContainerName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "find container:%s id error: %v\n", pccsContainerName, err)
-		return
-	}
-	//Check whether the pccs container exists
-	resp, err := cli.ContainerInspect(context.Background(), containerId)
-	if err != nil {
-		return
-	} else if resp.State.Running { //The container exists and is running, check whether it can be accessed normally
-		_, err = util.HttpGetWithoutCheckCert("https://localhost:8081/sgx/certification/v4/rootcacrl")
-		if err != nil { //Access failed
-			return
-		}
-		status = true
-	}
-	return
+func checkPccsStatus() (bool, error) {
+	return checkContainerRunning(pccsContainerName)
 }
 
 // Background upgrade tracking processing
@@ -679,26 +697,59 @@ func daemonCommandDeal() {
 			return
 		}
 	}
-	//start upgrade
-	ticker := time.NewTicker(time.Minute * 5)
+	// Start upgrade and persistence dependency supervision.
+	upgradeTicker := time.NewTicker(time.Minute * 5)
+	dependencyTicker := time.NewTicker(10 * time.Second)
+	worker := newUpgradeWorker()
+	defer upgradeTicker.Stop()
+	defer dependencyTicker.Stop()
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(quit)
 	for {
 		select {
-		case <-ticker.C:
+		case <-dependencyTicker.C:
+			if err := reconcileBadgerServiceInstance(); err != nil {
+				log.Errorf("reconcile Badger Service dependency failed: %v", err)
+			}
+		case <-upgradeTicker.C:
+			if worker.running || time.Now().Before(worker.nextUpgradeAt) {
+				continue
+			}
 			if !checkDcnodeCmdState() { //The dcnode does not have a start command, which means it is shut down manually and no background upgrade service is performed.
 				log.Info("dcnode is not start,skip upgrade")
 				continue
 			}
-			err = upgradeDeal()
-			if err != nil || !util.IsSgx2Support() { //If the upgrade fails or does not support sgx2.0, you can quickly enter the next upgrade check because the upgrade interruption time of nodes that do not support sgx2.0 is shorter.
+			revision, revisionErr := readStorageRevision(runCmdStateFilepath)
+			if revisionErr != nil {
+				log.Errorf("capture upgrade intent: %v", revisionErr)
+				continue
+			}
+			worker.start(time.Now(), revision, func() error { return upgradeDeal(revision, time.Now, &worker.versionFailure) })
+		case result := <-worker.results:
+			worker.running = false
+			if result.err != nil && result.err != errUpgradeRestart {
 				continue
 			}
 			//In order to prevent all nodes from being upgraded at the same time during the upgrade process, wait for a random period of time, and the maximum waiting time is 24 hours.
 			r := rand.New(rand.NewSource(time.Now().UnixNano()))
 			randnum := r.Int31n(int32(86400))
-			log.Infof("sleep %d seconds\n", randnum)
-			time.Sleep(time.Duration(randnum) * time.Second)
+			if err := upgradeTransition(result.revision, func() error {
+				if storageUsesTEE() {
+					worker.nextUpgradeAt = time.Now().Add(time.Duration(randnum) * time.Second)
+					log.Infof("next upgrade check after %s", worker.nextUpgradeAt)
+				}
+				if result.err == errUpgradeRestart {
+					cmd := exec.Command(os.Args[0], "upgrade", "daemon")
+					if err := cmd.Start(); err != nil {
+						return err
+					}
+					os.Exit(0)
+				}
+				return nil
+			}); err != nil {
+				log.Infof("skip stale upgrade cooldown: %v", err)
+			}
 		case <-quit:
 			os.Remove(daemonFilepath)
 			os.Exit(1)
@@ -707,17 +758,44 @@ func daemonCommandDeal() {
 }
 
 // Start dcstorage, and when the d flag is true, start the background upgrade service
-func startDcStorageNode() (err error) {
+func startDcStorageNodeLocked() (err error) {
+	return startDcStorageNodeWithImageLocked(runningNodeImage())
+}
+
+func startDcStorageNodeWithImageLocked(nodeImage string) (err error) {
+	if _, err = readDcstorageBadgerConfig(); err != nil {
+		return fmt.Errorf("validate Badger Service configuration: %w", err)
+	}
+	if err = validateStorageHostModeWith(config.RunningConfig.BadgerServiceEnabled, config.RunningConfig.BadgerServiceMode, util.IsSgx2Support()); err != nil {
+		return err
+	}
 	//Determine whether pccs (docker) is already running. If it is not running, it needs to be run first.
 	err = runPccsInDocker()
 	if err != nil {
 		return
 	}
-	if !util.IsSgx2Support() { //Need to start the local sgx service
-		startTeeReportServerDocker()
+	if needsStorageReportAgentWith(config.RunningConfig.BadgerServiceEnabled, util.IsSgx2Support()) {
+		if err = startTeeReportServerDocker(); err != nil {
+			return fmt.Errorf("start legacy dcstorage report agent: %w", err)
+		}
+	}
+	// The persistence service only needs to have its attestation socket ready.
+	// dcstorage provisions the database key during its own startup.
+	err = startBadgerServiceInDocker()
+	if err != nil {
+		return fmt.Errorf("start Badger Service dependency: %w", err)
+	}
+	if err = stopDcstorageIfBadgerInstanceChanged(); err != nil {
+		return fmt.Errorf("prepare dcstorage for Badger Service session: %w", err)
 	}
 	//Determine whether dcstorage is already running. If it is not running, it needs to be run.
-	err = startDcnodeInDocker()
+	if config.RunningConfig.BadgerServiceEnabled {
+		err = startDcnodeWithStableBadgerInstance(badgerServiceInstance, func() error {
+			return startDcnodeInDockerWithImage(nodeImage)
+		}, stopDcnodeInDocker, recordBadgerServiceInstance)
+	} else {
+		err = startDcnodeInDockerWithImage(nodeImage)
+	}
 	if err != nil {
 		fmt.Println("start dcstorage fail,error: ", err.Error())
 		return
@@ -732,6 +810,10 @@ func startDcChain() error {
 
 // start dcstorage in docker
 func startDcnodeInDocker() (err error) {
+	return startDcnodeInDockerWithImage(config.RunningConfig.NodeImage)
+}
+
+func startDcnodeInDockerWithImage(nodeImage string) (err error) {
 	ctx := context.Background()
 	_, err = util.CreateVolume(ctx, nodeVolume)
 	if err != nil {
@@ -763,11 +845,22 @@ func startDcnodeInDocker() (err error) {
 		Source: "/opt/dcnetio/etc",
 		Target: "/opt/dcnetio/etc",
 	}
+	mounts := []mount.Mount{dataMount, disksMount, etcMount}
+	if config.RunningConfig.BadgerServiceEnabled {
+		if err := os.MkdirAll(badgerServiceRunDir, 0700); err != nil {
+			return fmt.Errorf("create Badger Service run directory: %w", err)
+		}
+		mounts = append(mounts, mount.Mount{
+			Type:   mount.TypeBind,
+			Source: badgerServiceRunDir,
+			Target: badgerServiceRunDir,
+		})
+	}
 	hostConfig := &container.HostConfig{
 		RestartPolicy: container.RestartPolicy{
-			Name: "always",
+			Name: "unless-stopped",
 		},
-		Mounts:      []mount.Mount{dataMount, disksMount, etcMount},
+		Mounts:      mounts,
 		NetworkMode: "host",
 		Resources: container.Resources{
 			Devices: []container.DeviceMapping{
@@ -785,30 +878,32 @@ func startDcnodeInDocker() (err error) {
 		},
 		LogConfig: logConfig,
 	}
-	//Determine whether sgx is supported. In the early debugging stage, machines that do not support sgx can also run dcstorage.
-	if !util.IsSgxSupport() {
+	nativeMode := nativeStorageNodeWith(config.RunningConfig.BadgerServiceEnabled, config.RunningConfig.BadgerServiceMode, util.IsSgx2Support())
+	// Native mode never receives SGX devices, even on a host that happens to support SGX2.
+	if nativeMode || !util.IsSgxSupport() {
 		hostConfig = &container.HostConfig{
 			RestartPolicy: container.RestartPolicy{
-				Name: "always",
+				Name: "unless-stopped",
 			},
-			Mounts:      []mount.Mount{dataMount, disksMount, etcMount},
+			Mounts:      mounts,
 			NetworkMode: "host",
 			LogConfig:   logConfig,
 		}
 	}
-	containerConfig := &container.Config{ //Run the enclave in non-sgx2 simulation state, and use plug-in programs for node authentication (the machine must be in an environment supervised by the committee to maximize the performance of the machine that does not support sgx2, and it is only for the sgx1 device in the original debugging environment before going online. All subsequent devices must be support sgx2)
-		Image:      config.RunningConfig.NodeImage,
+	containerConfig := &container.Config{ //Native dcstorage is selected explicitly by BadgerServiceMode.
+		Image:      nodeImage,
 		Entrypoint: []string{"dcstorage_native"},
 	}
 	//Determine whether sgx2 is supported
-	if util.IsSgx2Support() {
+	if util.IsSgx2Support() && !nativeMode {
 		containerConfig = &container.Config{
-			Image:      config.RunningConfig.NodeImage,
+			Image:      nodeImage,
 			Entrypoint: []string{"dcstorage"},
 		}
 	}
 
-	//start container
+	// Keep automatic replacement disabled for dcstorage. On drift, operators must
+	// stop the service and recreate it so remote storage is never restarted here.
 	err = util.StartContainer(ctx, nodeContainerName, false, containerConfig, hostConfig)
 	if err != nil {
 		conflictMsg := fmt.Sprintf("Conflict. The container name \"/%s\" is already in use by container", nodeContainerName)
@@ -944,7 +1039,7 @@ func startDcupgradeInDocker() (err error) {
 		Image: config.RunningConfig.UpgradeImage,
 	}
 	//start container
-	util.StartContainer(ctx, upgradeContainerName, true, containerConfig, hostConfig)
+	err = util.StartContainer(ctx, upgradeContainerName, true, containerConfig, hostConfig)
 	return
 }
 
@@ -1092,81 +1187,98 @@ func sendBlockGcCommand() (err error) {
 // During the upgrade process, wait for dcupdate to obtain the node key from dcstorage
 func waitDcUpdateGetPeerSecret() (bool, error) {
 	dcSecretFlagUrl := fmt.Sprintf("http://%s:%d/secretflag", serverhost, dcUpgradeListenPort)
-	ticker := time.NewTicker(time.Second)
-	count := 0
+	return waitForPeerSecret(time.Second, time.Minute, func() ([]byte, error) { return util.HttpGet(dcSecretFlagUrl) })
+}
+
+func waitForPeerSecret(interval, timeout time.Duration, get func() ([]byte, error)) (bool, error) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var lastErr error
 	for {
-		<-ticker.C
-		respBody, err := util.HttpGet(dcSecretFlagUrl)
-		if err != nil {
-			count++
-			if count > 60 {
-				log.Errorf("waitDcUpdateGetPeerSecret requset fail,  err: %v\n", err)
-				return false, err
+		select {
+		case <-deadline.C:
+			if lastErr != nil {
+				return false, fmt.Errorf("wait for peer secret: %w", lastErr)
 			}
-			continue
-		}
-		flag := string(respBody)
-		if flag == "true" {
-			return true, nil
-		} else {
-			count++
-			if count > 60 {
-				return false, fmt.Errorf("dcupdate get peer secret timeout")
+			return false, errors.New("peer secret timeout")
+		case <-ticker.C:
+			body, err := get()
+			if err != nil {
+				lastErr = err
+				continue
 			}
-			continue
+			if string(body) == "true" {
+				return true, nil
+			}
 		}
 	}
-
 }
 
 // During the upgrade process, wait for the new version of dcstorage to retrieve the key from dcupdate.
 func waitNewDcGetPeerSecret() (bool, error) {
 	dcSecretFlagUrl := fmt.Sprintf("http://%s:%d/upgradeflag", serverhost, dcUpgradeListenPort)
-	ticker := time.NewTicker(time.Second)
-	count := 0
-	for {
-		<-ticker.C
-		respBody, err := util.HttpGet(dcSecretFlagUrl)
-		if err != nil {
-			if count%30 == 0 {
-				log.Infof("waitNewDcGetPeerSecret requset fail,  err: %v\n", err)
-			}
-			continue
-		}
-		flag := string(respBody)
-		if flag == "true" {
-			return true, nil
-		} else {
-			count++
-			if count > 600 { //Wait 10 minutes
-				return false, fmt.Errorf("new version dcstorage get peer secret timeout")
-			}
-			continue
-		}
-	}
-
+	return waitForPeerSecret(time.Second, 10*time.Minute, func() ([]byte, error) { return util.HttpGet(dcSecretFlagUrl) })
 }
 
 var verionLogFlag = true //Upgrade log printing flag to avoid repeated printing
 var waitEnclaveIdFlag = true
-var versionGetErrCount = 0 //Number of failed attempts to obtain version information
+
+type versionFailureState struct {
+	revision     string
+	firstFailure time.Time
+}
+
+func (state *versionFailureState) record(now time.Time, revision string, failed bool) bool {
+	if state.revision != revision {
+		state.revision = revision
+		state.firstFailure = time.Time{}
+	}
+	if !failed {
+		state.firstFailure = time.Time{}
+		return false
+	}
+	if state.firstFailure.IsZero() {
+		state.firstFailure = now
+		return false
+	}
+	if now.Sub(state.firstFailure) < 10*time.Minute {
+		return false
+	}
+	state.firstFailure = time.Time{}
+	return true
+}
+
+func ensureUpgradeDependencies(
+	checkNode, checkPccs func() (bool, error),
+	startNode, startPccs func() error,
+) error {
+	status, err := checkNode()
+	if err != nil {
+		return fmt.Errorf("check dcstorage status before upgrade: %w", err)
+	}
+	if !status {
+		return startNode()
+	}
+	status, err = checkPccs()
+	if err != nil {
+		return fmt.Errorf("check pccs status before upgrade: %w", err)
+	}
+	if !status {
+		return startPccs()
+	}
+	return nil
+}
 
 // dcstorage 程序升级处理
-func upgradeDeal() (err error) {
+func upgradeDeal(revision string, now func() time.Time, versionFailure *versionFailureState) (err error) {
 	//Determine whether the current dcstorage is running, if not, start dcstorage
-	status, err := checkDcnodeStatus()
-	if err != nil || !status {
-		err = startDcStorageNode()
-		if err != nil {
-			log.Errorf("start dcstorage fail,err: %v", err)
-			return
-		}
-	} else {
-		//Check if pccs is running, if not, start pccs
-		status, err := checkPccsStatus()
-		if err != nil || !status {
-			runPccsInDocker()
-		}
+	err = upgradeTransition(revision, func() error {
+		return ensureUpgradeDependencies(checkDcnodeStatus, checkPccsStatus, startDcStorageNodeLocked, runPccsInDocker)
+	})
+	if err != nil {
+		return err
 	}
 	//Get the version and enclaveid of the currently running dcstorage
 	version, enclaveId, err := getVersionByHttpGet(dcStorageListenPort)
@@ -1175,17 +1287,14 @@ func upgradeDeal() (err error) {
 			log.Info("wait dcstorage to start")
 			waitEnclaveIdFlag = false
 		}
-		if versionGetErrCount > 150 { //If the version information has not been obtained after more than 10 minutes, it is considered that dcstorage has not successfully obtained the secret. Try to start dcupgrade for upgrade assistance.
+		if versionFailure.record(now(), revision, true) && storageUsesTEE() {
 			log.Errorf("get dcstorage version info fail,err: %v", err)
-			versionGetErrCount = 0
 			//Start dcupgrade
-			startDcupgradeInDocker()
-		} else {
-			versionGetErrCount++
+			err = upgradeTransition(revision, startDcupgradeInDocker)
 		}
 		return
 	}
-	versionGetErrCount = 0
+	versionFailure.record(now(), revision, false)
 	if !waitEnclaveIdFlag {
 		log.Infof("dcstorage is running,version: %s,enclaveid: %s", version, enclaveId)
 	}
@@ -1214,7 +1323,7 @@ func upgradeDeal() (err error) {
 		}
 	}
 	//Determine whether the enclaveid of the currently running dcstorage is consistent with the latest configured node enclaveid on the blockchain
-	if enclaveId == programInfo.EnclaveId {
+	if storageUsesTEE() && enclaveId == programInfo.EnclaveId {
 		if verionLogFlag {
 			log.Infof("dcstorage is the latest version")
 			verionLogFlag = false
@@ -1253,15 +1362,28 @@ func upgradeDeal() (err error) {
 			TotalSize: uint64(fileSize),
 			LogFlag:   true,
 		}
-		savePath := fmt.Sprintf("/tmp/%s.tar", mCid)
+		archive, createErr := os.CreateTemp("", "dcstorage-*.tar")
+		if createErr != nil {
+			log.Errorf("create temporary image archive: %v", createErr)
+			continue
+		}
+		savePath := archive.Name()
+		if closeErr := archive.Close(); closeErr != nil {
+			os.Remove(savePath)
+			log.Errorf("close temporary image archive: %v", closeErr)
+			continue
+		}
 		err = util.DownloadFromIpfs(mCid, "", savePath, addrInfos, time.Hour, tObj)
 		if err == nil {
 			//Talk about image import obtained from DC network
 			err = loadDcStorageImage(context.Background(), savePath)
 			if err == nil {
 				imageLoadSuccess = true
-				break
 			}
+		}
+		os.Remove(savePath)
+		if imageLoadSuccess {
+			break
 		}
 	}
 	if !imageLoadSuccess {
@@ -1285,14 +1407,19 @@ func upgradeDeal() (err error) {
 		}
 	}
 	//First close the upgrade assistant program. Because whether the upgrade is successful or not, the internal flag of dcupgrade will only be reset when restarting, so it must be closed first.
-	stopUpgradeInDocker()
-	if util.IsSgx2Support() { //Sgx2 environment, you need to introduce an upgrade assistant program to transfer the node key
-		// Run the upgrade assistant
-		err = startDcupgradeInDocker()
-		if err != nil {
-			log.Errorf("startDcupgradeInDocker fail,err: %v", err)
-			return
+	err = upgradeTransition(revision, func() error {
+		if err := util.StopContainer(context.Background(), upgradeContainerName, 10); err != nil {
+			return err
 		}
+		if storageUsesTEE() {
+			return startDcupgradeInDocker()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if storageUsesTEE() { //TEE upgrades require the key-transfer assistant.
 		// Wait for dcupdate to successfully obtain the node key
 		_, err = waitDcUpdateGetPeerSecret()
 		if err != nil {
@@ -1301,41 +1428,43 @@ func upgradeDeal() (err error) {
 		}
 	}
 	//Close the currently running dcstorage
-	err = stopDcnodeInDocker()
-	if err != nil {
-		log.Errorf("stopDcnodeInDocker fail,err: %v", err)
-		time.Sleep(10 * time.Second) //If you do not exit directly, the loop may fail due to apparmor, and you will never be able to upgrade.
-	}
-	//Delete the docker container of the old version of dcstoragenode
-	err = removeDcStorageNodeInDocker()
-	if err != nil {
-		log.Errorf("removeDcStorageNodeInDocker fail,err: %v", err)
-		return
-	}
-	//Update the image of dc storagenode to ensure that when starting, the new version of dcstorage is started.
-	config.RunningConfig.NodeImage = tagUrl
-	//Run the downloaded dcstorage program
-	err = startDcStorageNode()
+	err = upgradeTransition(revision, func() error {
+		if err := util.CheckLocalImage(context.Background(), tagUrl); err != nil {
+			return err
+		}
+		if err := stopDcnodeInDocker(); err != nil {
+			return err
+		}
+		if err := removeDcStorageNodeInDocker(); err != nil {
+			return err
+		}
+		updatedConfig := *config.RunningConfig
+		updatedConfig.NodeImage = tagUrl
+		if err := saveRunningManagerConfig(&updatedConfig); err != nil {
+			return err
+		}
+		return startDcStorageNodeWithImageLocked(tagUrl)
+	})
 	if err != nil {
 		log.Errorf("upgrade-startDcStorageNode fail,err: %v", err)
 		return
 	}
 	log.Info("wait new version to get peer secret")
-	if util.IsSgx2Support() {
+	if storageUsesTEE() {
 		// Wait for the new version of dcstorage to successfully obtain the node key
 		_, err = waitNewDcGetPeerSecret()
 		if err != nil {
 			log.Errorf("update fail,err: %v", err)
 			return
 		}
-		stopUpgradeInDocker()
+		if err = upgradeTransition(revision, func() error {
+			return util.StopContainer(context.Background(), upgradeContainerName, 10)
+		}); err != nil {
+			return err
+		}
 		log.Infof("new version dcstorage  get peer sceret success")
 	}
 	//Save the configuration file to ensure that the next time you start it, the new version of dcstorage will be started.
-	if err = config.SaveConfig(config.RunningConfig); err != nil {
-		log.Errorf("save config fail,err: %v", err)
-		return
-	}
 	//Wait for dcstorage to restart successfully after obtaining the secret. Wait up to 10 minutes.
 	log.Info("wait new version dcstorage to start with secret, max wait 10 minutes...")
 	count := 0
@@ -1356,18 +1485,15 @@ func upgradeDeal() (err error) {
 		log.Errorf("dcstorage version check fail,version: %s, configedVersion: %s", version, programInfo.Version)
 		return
 	}
-	if enclaveId != programInfo.EnclaveId && util.IsSgx2Support() {
+	if enclaveId != programInfo.EnclaveId && storageUsesTEE() {
 		log.Errorf("dcstorage enclaveid check fail,enclaveId: %s, configedEnclaveId: %s", enclaveId, programInfo.EnclaveId)
 		//Stop new version of dcstorage
-		stopDcnodeInDocker()
+		err = upgradeTransition(revision, stopDcnodeInDocker)
 		return
 	}
 	log.Infof("dcstorage upgrade success,version: %s,enclaveid: %s", version, enclaveId)
 	//dc自身重启,因为启动docker容器的时候，内存会有泄漏，无法回收,所以重启后台升级服务
-	cmd := exec.Command(os.Args[0], "upgrade", "daemon")
-	cmd.Start() // 开始执行新进程，不等待新进程退出
-	os.Exit(0)
-	return
+	return errUpgradeRestart
 }
 
 // Pull new docker image
@@ -1403,18 +1529,16 @@ func pullDcStorageNodeImage(image string) (err error) {
 func loadDcStorageImage(ctx context.Context, imagePath string) (err error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv)
 	if err != nil {
-		return
+		return err
 	}
-	// Open the file input.txt
+	defer cli.Close()
 	imageReader, err := os.Open(imagePath)
 	if err != nil {
-		log.Error(err)
+		return fmt.Errorf("open Docker image archive %q: %w", imagePath, err)
 	}
-	// close file
 	defer imageReader.Close()
 	_, err = cli.ImageLoad(ctx, imageReader, true)
-	return
-
+	return err
 }
 
 //Reading file method
@@ -1427,42 +1551,16 @@ func removeDcStorageNodeInDocker() (err error) {
 	if err != nil {
 		return
 	}
+	defer cli.Close()
 	//Get the docker container id of dcstorage
 	containers, err := cli.ContainerList(context.Background(), types.ContainerListOptions{All: true})
 	if err != nil {
 		return
 	}
 	for _, container := range containers {
-		if container.Image == config.RunningConfig.NodeImage {
-			log.Infof("begin to remove old version dcstorage docker container,container id: %s", container.ID)
-			fmt.Printf("begin to remove old version dcstorage docker container,container id: %s\n", container.ID)
-			err = cli.ContainerRemove(context.Background(), container.ID, types.ContainerRemoveOptions{Force: true})
-			if err != nil {
-				continue
-			}
-			log.Infof("remove old version dcstorage docker container success")
-			return
-		} else {
-			//Remove old version of dcstorage container
-			if strings.Contains(container.Image, "dcstorage") {
-				log.Infof("begin to remove old version dcstorage docker container,container id: %s", container.ID)
-				err = cli.ContainerRemove(context.Background(), container.ID, types.ContainerRemoveOptions{Force: true})
-				if err != nil {
-					continue
-				}
-				log.Infof("remove old version dcstorage docker container success")
-				return
-			}
-			for _, name := range container.Names {
-				if name == nodeContainerName {
-					log.Infof("begin to remove old version dcstorage docker container,container id: %s", container.ID)
-					err = cli.ContainerRemove(context.Background(), container.ID, types.ContainerRemoveOptions{Force: true})
-					if err != nil {
-						continue
-					}
-					log.Infof("remove old version dcstorage docker container success")
-					return
-				}
+		for _, name := range container.Names {
+			if name == "/"+nodeContainerName {
+				return cli.ContainerRemove(context.Background(), container.ID, types.ContainerRemoveOptions{Force: true})
 			}
 		}
 
@@ -1600,7 +1698,11 @@ func showLogsForContainer(containerId string, tnum int) error {
 
 // find container id by Name
 func findContainerIdByName(containerName string) (containerId string, err error) {
-	cli, _ := client.NewClientWithOpts(client.FromEnv)
+	cli, err := client.NewClientWithOpts(client.FromEnv)
+	if err != nil {
+		return "", err
+	}
+	defer cli.Close()
 	containers, err := cli.ContainerList(context.Background(), types.ContainerListOptions{All: true})
 	if err != nil {
 		return

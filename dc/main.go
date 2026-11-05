@@ -84,5 +84,4 @@ func main() {
 	default:
 		command.ShowHelp()
 	}
-	os.Exit(1)
 }

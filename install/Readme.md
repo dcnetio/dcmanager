@@ -36,6 +36,43 @@ sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installa
 . /etc/bash_completion # to enable command completion
 ```
 
+The installer requires Ubuntu amd64. It uses its own APT source list at
+`/opt/dcnetio/etc/install-apt.list`; existing system and third-party repositories
+are not rewritten or queried by the installer. `--registry cn` selects the Aliyun
+Ubuntu and Docker mirrors for installation. No full-system upgrade is performed.
+A failing unrelated NodeSource repository therefore does not block installation,
+but still needs separate repair for normal system-wide APT operations.
+
+Rerunning the installer keeps existing configuration and pulls its exact image
+references without changing their versions or registry. On a fresh install,
+`--registry` also selects the DC image registry. To explicitly replace existing
+configuration with the bundled defaults, run:
+
+```bash
+sudo ./install.sh --registry cn --overwrite-config
+```
+
+Existing configuration is backed up under `/opt/dcnetio/config-backup.*` before
+replacement. Existing command symlinks are updated automatically; an unrelated
+regular file at `/usr/bin/dc` is left untouched and reported as an error. Package,
+image-pull and service-start failures stop installation with a nonzero status.
+Docker installed through Snap must be migrated manually before installation.
+
+Installation prepares all five core images, including the report agent, before
+writing the resolved image references. Both domestic and international branches
+use the same validation and failure handling. Badger Service retains its explicit
+configured pin and is never upgraded implicitly.
+
+Reinstallation stops the maintenance daemon, serializes configuration replacement
+with storage lifecycle operations, snapshots configuration, and restarts the new
+manager after preparation succeeds. If installation fails after the daemon stops,
+it stays stopped: fix the error and rerun before resuming automatic maintenance.
+Stored data permissions are not recursively changed.
+
+Uninstallation stops the daemon and managed containers, then removes the CLI and
+systemd unit. Configuration, node data, Docker volumes and images are retained for
+recovery or reinstallation. Permanent data deletion is a separate manual operation.
+
 ### Config service
 
 - Config service

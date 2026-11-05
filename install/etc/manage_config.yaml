@@ -6,6 +6,9 @@ chainRpcListenPort: 9944
 pccsKey: 
 chainImage: ghcr.io/dcnetio/dcchain:latest
 nodeImage: ghcr.io/dcnetio/dcstorage:latest
+badgerServiceEnabled: false
+badgerServiceImage: ghcr.io/dcnetio/badger-service:latest
+badgerServiceMode: auto
 upgradeImage: ghcr.io/dcnetio/dcupgrade:latest
 pccsImage: ghcr.io/dcnetio/pccs:latest
 registry: cn

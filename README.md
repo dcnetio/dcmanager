@@ -10,6 +10,7 @@ The **DC**  network is structured around both core and auxiliary components. The
 - **DC_DebugEnv**: Deployed based on Docker, the entire DC test network can be set up locally for development and debugging. Once the DApp development is complete, it only requires switching the blockchain address to the official DC network to go live and launch.
 - **DCManager**: The DC network node deployment and maintenance tools assist users in quickly setting up and operating DC network nodes, and provide monitoring and maintenance functions for the nodes.
 - **DCUpgrade**: The DC network node upgrade tool is mainly responsible for assisting in the transition and transfer of keys sealed by TEE during the DCStorage upgrade process. The program itself also runs in a TEE.
+- **Badger Service**: An optional dedicated EGo container that exclusively opens the existing encrypted `/opt/dcnetio/disks/ipfslite` datastore. DCStorage and Badger Service communicate through `/run/dcnet/badger-service.sock`; the database remains closed until DCStorage completes mutual local attestation and provisions the existing engine key.
 
 ## Preparation work
 
@@ -35,6 +36,43 @@ The **DC**  network is structured around both core and auxiliary components. The
 sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installation in china 
 . /etc/bash_completion # to enable command completion
 ```
+
+The installer requires Ubuntu amd64. It uses its own APT source list at
+`/opt/dcnetio/etc/install-apt.list`; existing system and third-party repositories
+are not rewritten or queried by the installer. `--registry cn` selects the Aliyun
+Ubuntu and Docker mirrors for installation. No full-system upgrade is performed.
+A failing unrelated NodeSource repository therefore does not block installation,
+but still needs separate repair for normal system-wide APT operations.
+
+Rerunning the installer keeps existing configuration and pulls its exact image
+references without changing their versions or registry. On a fresh install,
+`--registry` also selects the DC image registry. To explicitly replace existing
+configuration with the bundled defaults, run:
+
+```bash
+sudo ./install.sh --registry cn --overwrite-config
+```
+
+Existing configuration is backed up under `/opt/dcnetio/config-backup.*` before
+replacement. Existing command symlinks are updated automatically; an unrelated
+regular file at `/usr/bin/dc` is left untouched and reported as an error. Package,
+image-pull and service-start failures stop installation with a nonzero status.
+Docker installed through Snap must be migrated manually before installation.
+
+Installation prepares all five core images, including the report agent, before
+writing the resolved image references. Both domestic and international branches
+use the same validation and failure handling. Badger Service retains its explicit
+configured pin and is never upgraded implicitly.
+
+Reinstallation stops the maintenance daemon, serializes configuration replacement
+with storage lifecycle operations, snapshots configuration, and restarts the new
+manager after preparation succeeds. If installation fails after the daemon stops,
+it stays stopped: fix the error and rerun before resuming automatic maintenance.
+Stored data permissions are not recursively changed.
+
+Uninstallation stops the daemon and managed containers, then removes the CLI and
+systemd unit. Configuration, node data, Docker volumes and images are retained for
+recovery or reinstallation. Permanent data deletion is a separate manual operation.
 
 ### Config service
 
@@ -62,6 +100,46 @@ sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installa
 
 ### Run service
 
+Storage start/stop, Badger reconciliation, and upgrade Docker transitions share
+the host file lock `/opt/dcnetio/data/.lifecycle.lock`. Do not unlink this file
+while managers are running. Explicit storage start/stop records `.cmdstate`
+under this lock before changing containers. Each explicit command first writes
+a unique random revision by atomic rename to `.cmdstate.generation`; a revision
+write failure aborts the command before changing state or containers. The
+`.cmdstate` contents remain `start` or `stop`. Automatic transitions re-read it
+after acquiring the lock, so a completed stop prevents a pending upgrade or
+reconciliation from restarting storage. Internal `Locked` helpers require the
+caller to own the lock; they do not acquire it again. Upgrade preparation
+captures the revision before taking the transition lock and every upgrade
+transition must still match it. A stop followed by start invalidates an older
+upgrade. Automatic reconciliation does not change the revision. The manager
+configuration is a startup snapshot: after editing `manage_config.yaml`, restart
+dcmanager before starting storage or allowing automatic reconciliation or an
+upgrade to continue. Those transitions compare the persisted structured config
+with the startup snapshot while holding the lifecycle lock and fail closed if
+the file changed, is missing, or cannot be parsed. Existing
+installations without a revision file remain supported until an explicit command
+creates one; unreadable or malformed revisions fail closed.
+
+Image downloads and upgrade key-transfer waits run outside the lock. The final
+node replacement checks the image locally before stopping storage and leaves a
+healthy Badger Service running. Docker recreation also checks the replacement
+image locally before removing an existing container; it does not pull images.
+
+The daemon runs at most one upgrade worker at a time and receives its result on
+a one-slot buffered channel. Downloads and key-transfer waits leave the main
+select available for dependency supervision and quit signals. The main loop
+sets the randomized SGX2 cooldown when it receives a successful result, after
+checking that the captured revision still matches the current started intent.
+A completed replacement also requests the existing daemon restart through this
+result path. On quit the daemon exits the process without waiting for the worker;
+downloads are not cancelled and the buffered result does not require a receiver.
+Lock acquisition and Docker requests have no overall deadline, so a hung Docker
+daemon can still delay stop and supervision during locked transitions. These
+are cooperative locks: external Docker commands, old managers, and installer
+scripts do not participate. The lock does not provide rollback after a failed
+replacement or serialize preparations across different daemon processes.
+
 - Please make sure the following ports are not occupied before starting：
   - 60666 9944   (for DCChain)
   - 6667 4006 4016 4026(for DCStorage)
@@ -77,7 +155,7 @@ sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installa
 - Start Service
 
   ```shell
-   dc start  {storage|chain|all} 
+  dc start {storage|badger|chain|pccs|all}
   ```
 
 - Check service status
@@ -89,7 +167,7 @@ sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installa
 - View service log
 
   ```shell
-  dc log  {storage|chain|upgrade|pccs} [num] 
+  dc log {storage|badger|chain|upgrade|pccs} [num]
   ```
 
 - View service version information, and the current node's EnclaveID for DCStorage
@@ -107,8 +185,48 @@ sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installa
 - Stop service
 
   ```shell
-  dc stop {storage|chain|all}
+  dc stop {storage|badger|chain|pccs|all}
   ```
+
+### Manage Badger Service
+
+Badger Service support is backward compatible and disabled by default. Enable it in both configuration files only after the enclave identity, remote-backend production gate and snapshot migration validation have been completed:
+
+```yaml
+# /opt/dcnetio/etc/manage_config.yaml
+badgerServiceEnabled: true
+badgerServiceImage: ghcr.io/dcnetio/badger-service:<validated-tag>
+badgerServiceMode: auto
+```
+
+The default `auto` selects TEE on SGX2 hosts and native otherwise for both processes. Both configuration files must use matching modes (`auto`, `tee`, or `native`); omitted modes mean `auto`. Native containers receive the shared disks and `/run/dcnet` socket mount but no SGX devices; Unix socket permissions are the authentication boundary, so this mode must not be used across hosts or over TCP. Explicit native mode also skips TEE key-transfer helpers during node upgrades on SGX2 hosts. TEE mode retains enclave verification and its production gate. All modes use the single pinned `badgerServiceImage`; the installer pulls it once and never substitutes `latest` or rewrites image references. The obsolete `badgerServiceNativeImage` setting is no longer used.
+
+```yaml
+# /opt/dcnetio/etc/dcstorage_config.yaml
+dbrestore: false
+badgerService:
+  enabled: true
+  mode: auto
+  socket: /run/dcnet/badger-service.sock
+  ipfslitePath: /opt/dcnetio/disks/ipfslite
+```
+
+The single image must contain both entrypoints: `badger-service` launches the signed artifact through `ego run`, and `badger-service_native` runs the ordinary Go artifact. DCManager explicitly selects the entrypoint. Both accept these command arguments; native mode additionally receives `-native`:
+
+```text
+-socket /run/dcnet/badger-service.sock
+-ipfslite /opt/dcnetio/disks/ipfslite
+```
+
+`dc start storage` prepares dependencies, starts Badger Service and waits up to 30 seconds for its UDS listener before starting DCStorage. The instance is checked before and after node startup and recorded only if unchanged. The service does not need the database key to listen; DCStorage sends the compatible engine key in an encrypted provisioning handshake. TEE mode additionally requires mutual local attestation; native mode relies on restricted same-host socket access. A configuration mismatch or missing socket prevents DCStorage startup. Normal node upgrades keep the healthy Badger Service running.
+
+`dc stop storage` stops DCStorage before Badger Service. `dc stop badger` also stops DCStorage first. `dc status all` and `dc log badger` include the managed service.
+
+DCManager never replaces a running DCStorage or Badger Service container when its image, command, mounts, devices, network, or restart policy has drifted. Stop DCStorage first, stop and remove the drifted container, then run `dc start storage` to recreate the stack. This explicit workflow prevents a same-image Badger Service specification change from replacing the database process while DCStorage still has an active session.
+
+For the first migration, do not start the containers separately. Stop DCStorage, take and verify a datastore snapshot, update both configuration files, pull the validated Badger Service image, and run `dc start storage`. DCManager will start Badger Service first and start DCStorage only after the UDS listener is reachable. Keep `dbrestore: false`; test the procedure against the snapshot before pointing Badger Service at the production datastore. Roll back by stopping both containers and restoring the two configuration files—never let legacy DCStorage and Badger Service open `ipfslite` at the same time.
+
+The upgrade daemon checks the Badger Service container ID, Docker `StartedAt` value, and live UDS listener every 10 seconds. If Docker restarts or replaces the service, DCManager stops and restarts DCStorage so it establishes a new attested session. Keep the daemon running in production; Docker's restart policy alone cannot rebuild DCStorage's attested session. The shared socket directory is mounted into both containers. In remote mode, Badger Service must be the only process that opens the `ipfslite` datastore, even though DCStorage still mounts the parent disks directory for its other data.
 
 ### Uninstall service
   

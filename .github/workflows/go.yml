@@ -18,8 +18,14 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v3
       with:
-        go-version: 1.24.x
-        
+        go-version-file: go.mod
+
+    - name: Validate installer and maintenance tests
+      run: |
+        bash install/scripts/tests/safety_test.sh
+        bash install/scripts/tests/install_test.sh
+        go test ./command ./config ./util ./dc
+
     - name: Build
       run: go build -v ./...
     
