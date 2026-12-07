@@ -357,7 +357,7 @@ func validBadgerConfig() dcstorageBadgerConfig {
 	var cfg dcstorageBadgerConfig
 	cfg.BadgerService.Enabled = true
 	cfg.BadgerService.Mode = "tee"
-	cfg.BadgerService.Socket = "/run/dcnet/badger-service.sock"
+	cfg.BadgerService.Socket = "/run/dcnetio/badger-service.sock"
 	cfg.BadgerService.IPFSLitePath = "/opt/dcnetio/disks/ipfslite"
 	return cfg
 }
@@ -471,9 +471,9 @@ func TestBadgerServiceSingleImageEntrypoints(t *testing.T) {
 	const image = "registry.example/badger-service:v2"
 	for _, mode := range []string{"tee", "native"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := badgerServiceContainerConfig(mode, image, "/run/dcnet/badger-service.sock", badgerServiceStorePath)
+			cfg := badgerServiceContainerConfig(mode, image, "/run/dcnetio/badger-service.sock", badgerServiceStorePath)
 			entrypoint := "badger-service"
-			wantArgs := []string{"-socket", "/run/dcnet/badger-service.sock", "-ipfslite", badgerServiceStorePath}
+			wantArgs := []string{"-socket", "/run/dcnetio/badger-service.sock", "-ipfslite", badgerServiceStorePath}
 			if mode == "native" {
 				entrypoint = "badger-service_native"
 				wantArgs = append([]string{"-native"}, wantArgs...)

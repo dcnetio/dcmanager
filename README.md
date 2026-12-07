@@ -10,7 +10,7 @@ The **DC**  network is structured around both core and auxiliary components. The
 - **DC_DebugEnv**: Deployed based on Docker, the entire DC test network can be set up locally for development and debugging. Once the DApp development is complete, it only requires switching the blockchain address to the official DC network to go live and launch.
 - **DCManager**: The DC network node deployment and maintenance tools assist users in quickly setting up and operating DC network nodes, and provide monitoring and maintenance functions for the nodes.
 - **DCUpgrade**: The DC network node upgrade tool is mainly responsible for assisting in the transition and transfer of keys sealed by TEE during the DCStorage upgrade process. The program itself also runs in a TEE.
-- **Badger Service**: An optional dedicated EGo container that exclusively opens the existing encrypted `/opt/dcnetio/disks/ipfslite` datastore. DCStorage and Badger Service communicate through `/run/dcnet/badger-service.sock`; the database remains closed until DCStorage completes mutual local attestation and provisions the existing engine key.
+- **Badger Service**: An optional dedicated EGo container that exclusively opens the existing encrypted `/opt/dcnetio/disks/ipfslite` datastore. DCStorage and Badger Service communicate through `/run/dcnetio/badger-service.sock`; the database remains closed until DCStorage completes mutual local attestation and provisions the existing engine key.
 
 ## Preparation work
 
@@ -201,7 +201,7 @@ badgerServiceImage: ghcr.io/dcnetio/badger-service:<validated-tag>
 badgerServiceMode: auto
 ```
 
-The default `auto` selects TEE on SGX2 hosts and native otherwise for both processes. Both configuration files must use matching modes (`auto`, `tee`, or `native`); omitted modes mean `auto`. Native containers receive the shared disks and `/run/dcnet` socket mount but no SGX devices; Unix socket permissions are the authentication boundary, so this mode must not be used across hosts or over TCP. Explicit native mode also skips TEE key-transfer helpers during node upgrades on SGX2 hosts. TEE mode retains enclave verification and its production gate. All modes use the single pinned `badgerServiceImage`; the installer pulls it once and never substitutes `latest` or rewrites image references. The obsolete `badgerServiceNativeImage` setting is no longer used.
+The default `auto` selects TEE on SGX2 hosts and native otherwise for both processes. Both configuration files must use matching modes (`auto`, `tee`, or `native`); omitted modes mean `auto`. Native containers receive the shared disks and `/run/dcnetio` socket mount but no SGX devices; Unix socket permissions are the authentication boundary, so this mode must not be used across hosts or over TCP. Explicit native mode also skips TEE key-transfer helpers during node upgrades on SGX2 hosts. TEE mode retains enclave verification and its production gate. All modes use the single pinned `badgerServiceImage`; the installer pulls it once and never substitutes `latest` or rewrites image references. The obsolete `badgerServiceNativeImage` setting is no longer used.
 
 ```yaml
 # /opt/dcnetio/etc/dcstorage_config.yaml
@@ -209,14 +209,14 @@ dbrestore: false
 badgerService:
   enabled: true
   mode: auto
-  socket: /run/dcnet/badger-service.sock
+  socket: /run/dcnetio/badger-service.sock
   ipfslitePath: /opt/dcnetio/disks/ipfslite
 ```
 
 The single image must contain both entrypoints: `badger-service` launches the signed artifact through `ego run`, and `badger-service_native` runs the ordinary Go artifact. DCManager explicitly selects the entrypoint. Both accept these command arguments; native mode additionally receives `-native`:
 
 ```text
--socket /run/dcnet/badger-service.sock
+-socket /run/dcnetio/badger-service.sock
 -ipfslite /opt/dcnetio/disks/ipfslite
 ```
 

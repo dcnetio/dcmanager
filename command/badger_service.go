@@ -19,7 +19,7 @@ import (
 
 const (
 	badgerServiceContainerName = "badger-service"
-	badgerServiceRunDir        = "/run/dcnet"
+	badgerServiceRunDir        = "/run/dcnetio"
 	badgerServiceStorePath     = "/opt/dcnetio/disks/ipfslite"
 	dcstorageConfigPath        = "/opt/dcnetio/etc/dcstorage_config.yaml"
 	badgerServiceInstanceFile  = "/opt/dcnetio/data/.badgerserviceinstance"
