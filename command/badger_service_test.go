@@ -478,8 +478,32 @@ func TestBadgerServiceSingleImageEntrypoints(t *testing.T) {
 				entrypoint = "badger-service_native"
 				wantArgs = append([]string{"-native"}, wantArgs...)
 			}
+
 			if cfg.Image != image || !reflect.DeepEqual([]string(cfg.Entrypoint), []string{entrypoint}) || !reflect.DeepEqual([]string(cfg.Cmd), wantArgs) {
 				t.Fatalf("unexpected single-image launch: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestBadgerServiceHostNetworkAndTEEDevices(t *testing.T) {
+	for _, test := range []struct {
+		mode       string
+		wantDevice bool
+	}{
+		{mode: "tee", wantDevice: true},
+		{mode: "native", wantDevice: false},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			host := badgerServiceHostConfig(test.mode)
+			if host.NetworkMode != "host" {
+				t.Fatalf("network mode = %q, want host for shared PCCS localhost and UDS", host.NetworkMode)
+			}
+			if got := len(host.Resources.Devices) > 0; got != test.wantDevice {
+				t.Fatalf("SGX device mappings present = %t, want %t", got, test.wantDevice)
+			}
+			if len(host.Mounts) != 2 || host.Mounts[0].Target != "/opt/dcnetio/disks" || host.Mounts[1].Target != badgerServiceRunDir {
+				t.Fatalf("unexpected service mounts: %+v", host.Mounts)
 			}
 		})
 	}

@@ -5,6 +5,9 @@ After=network-online.target docker.service
 Requires=docker.service
 
 [Service]
+User=dcnetio
+Group=dcnetio
+SupplementaryGroups=docker
 ExecStart=/opt/dcnetio/bin/dc upgrade daemon
 Restart=always
 RestartSec=10

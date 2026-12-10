@@ -120,7 +120,17 @@ sudo systemctl enable dc.service
 
 sudo chown dcnetio:dcnetio "$installdir" "$datadir" "$disksdir"
 sudo chown -R dcnetio:dcnetio "$installetcdir"
-sudo chmod 775 "$installdir" "$datadir" "$disksdir"
+if [[ -e "$installdir/log" ]]; then
+    sudo chown dcnetio:dcnetio "$installdir/log"
+fi
+sudo chmod 775 "$installdir" "$disksdir"
+sudo chmod 2775 "$datadir"
+for state_file in .lifecycle.lock .cmdstate .cmdstate.generation .dcupgradedaemon .badgerserviceinstance; do
+    if [[ -e "$datadir/$state_file" ]]; then
+        sudo chown dcnetio:dcnetio "$datadir/$state_file"
+        sudo chmod 660 "$datadir/$state_file"
+    fi
+done
 sudo chmod 750 "$installetcdir"
 sudo chmod 640 "$installetcdir/"*.yaml
 flock -u 8

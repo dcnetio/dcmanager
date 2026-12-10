@@ -146,12 +146,22 @@ func startBadgerServiceInDocker() error {
 	if err := os.Chmod(badgerServiceRunDir, 0700); err != nil {
 		return fmt.Errorf("secure badger service run directory: %w", err)
 	}
+	hostConfig := badgerServiceHostConfig(mode)
+	containerConfig := badgerServiceContainerConfig(mode, image, badgerCfg.BadgerService.Socket, badgerCfg.BadgerService.IPFSLitePath)
+	if err := util.StartContainer(context.Background(), badgerServiceContainerName, false, containerConfig, hostConfig); err != nil {
+		return fmt.Errorf("start badger service container: %w", err)
+	}
+	return waitForBadgerServiceSocket(badgerCfg.BadgerService.Socket, 30*time.Second)
+}
+
+func badgerServiceHostConfig(mode string) *container.HostConfig {
 	logConfig := container.LogConfig{Type: "json-file", Config: map[string]string{
 		"max-size": "100m",
 		"max-file": "3",
 	}}
 	hostConfig := &container.HostConfig{
 		RestartPolicy: container.RestartPolicy{Name: "unless-stopped"},
+		NetworkMode:   "host",
 		Mounts: []mount.Mount{
 			{Type: mount.TypeBind, Source: "/opt/dcnetio/disks", Target: "/opt/dcnetio/disks"},
 			{Type: mount.TypeBind, Source: badgerServiceRunDir, Target: badgerServiceRunDir},
@@ -164,11 +174,7 @@ func startBadgerServiceInDocker() error {
 			{PathOnHost: "/dev/sgx/provision", PathInContainer: "/dev/sgx/provision", CgroupPermissions: "rwm"},
 		}
 	}
-	containerConfig := badgerServiceContainerConfig(mode, image, badgerCfg.BadgerService.Socket, badgerCfg.BadgerService.IPFSLitePath)
-	if err := util.StartContainer(context.Background(), badgerServiceContainerName, false, containerConfig, hostConfig); err != nil {
-		return fmt.Errorf("start badger service container: %w", err)
-	}
-	return waitForBadgerServiceSocket(badgerCfg.BadgerService.Socket, 30*time.Second)
+	return hostConfig
 }
 
 func badgerServiceContainerConfig(mode, image, socketPath, storePath string) *container.Config {

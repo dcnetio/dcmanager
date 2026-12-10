@@ -21,11 +21,16 @@ func withLifecycleLock(path string, transition func() error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0660)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	// The installer runs the daemon as dcnetio and makes the data directory
+	// setgid so the daemon and regular dcnetio users can share the lock.
+	if err := file.Chmod(0660); err != nil {
+		return fmt.Errorf("set storage lifecycle lock permissions: %w", err)
+	}
 	for {
 		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
 		if err != syscall.EINTR {

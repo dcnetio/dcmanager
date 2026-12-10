@@ -192,7 +192,7 @@ replacement or serialize preparations across different daemon processes.
 
 ### Manage Badger Service
 
-Badger Service support is backward compatible and disabled by default. Enable it in both configuration files only after the enclave identity, remote-backend production gate and snapshot migration validation have been completed:
+Badger Service support is backward compatible and disabled by default. Enable it in both configuration files after validating the service enclave identity and testing datastore takeover on a production snapshot:
 
 ```yaml
 # /opt/dcnetio/etc/manage_config.yaml
@@ -201,7 +201,7 @@ badgerServiceImage: ghcr.io/dcnetio/badger-service:<validated-tag>
 badgerServiceMode: auto
 ```
 
-The default `auto` selects TEE on SGX2 hosts and native otherwise for both processes. Both configuration files must use matching modes (`auto`, `tee`, or `native`); omitted modes mean `auto`. Native containers receive the shared disks and `/run/dcnetio` socket mount but no SGX devices; Unix socket permissions are the authentication boundary, so this mode must not be used across hosts or over TCP. Explicit native mode also skips TEE key-transfer helpers during node upgrades on SGX2 hosts. TEE mode retains enclave verification and its production gate. All modes use the single pinned `badgerServiceImage`; the installer pulls it once and never substitutes `latest` or rewrites image references. The obsolete `badgerServiceNativeImage` setting is no longer used.
+The default `auto` selects TEE on SGX2 hosts and native otherwise for both processes. Both configuration files must use matching modes (`auto`, `tee`, or `native`); omitted modes mean `auto`. Native containers receive the shared disks and `/run/dcnetio` socket mount but no SGX devices; Unix socket permissions are the authentication boundary, so this mode must not be used across hosts or over TCP. Explicit native mode also skips TEE key-transfer helpers during node upgrades on SGX2 hosts. TEE mode performs mutual local attestation before provisioning the database key. All modes use the single pinned `badgerServiceImage`; the installer pulls it once and never substitutes `latest` or rewrites image references. The obsolete `badgerServiceNativeImage` setting is no longer used.
 
 ```yaml
 # /opt/dcnetio/etc/dcstorage_config.yaml
@@ -213,7 +213,7 @@ badgerService:
   ipfslitePath: /opt/dcnetio/disks/ipfslite
 ```
 
-The single image must contain both entrypoints: `badger-service` launches the signed artifact through `ego run`, and `badger-service_native` runs the ordinary Go artifact. DCManager explicitly selects the entrypoint. Both accept these command arguments; native mode additionally receives `-native`:
+The single image must contain both entrypoints: `badger-service` is the `ego bundle` executable and is invoked directly; `badger-service_native` runs the ordinary Go artifact. DCManager explicitly selects the entrypoint. Both accept these command arguments; native mode additionally receives `-native`:
 
 ```text
 -socket /run/dcnetio/badger-service.sock
