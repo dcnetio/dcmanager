@@ -247,7 +247,7 @@ func StopCommandDeal() {
 	}
 	switch os.Args[2] {
 	case "storage":
-		if err := stopStorageAndBadger(); err != nil {
+		if err := storageLifecycle("stop", stopStorageLocked); err != nil {
 			log.Error(err)
 		}
 	case "badger":
@@ -285,6 +285,13 @@ func StopCommandDeal() {
 	}
 }
 
+func stopStorageLocked() error {
+	if err := stopDcnodeInDocker(); err != nil {
+		return fmt.Errorf("stop dcstorage: %w", err)
+	}
+	return stopUpgradeInDocker()
+}
+
 func stopStorageAndBadger() error {
 	return storageLifecycle("stop", stopStorageAndBadgerLocked)
 }
@@ -293,7 +300,7 @@ func stopStorageAndBadgerLocked() error {
 	if err := stopStorageAndBadgerWith(func() error { return nil }, stopDcnodeInDocker, stopBadgerServiceInDocker); err != nil {
 		return err
 	}
-	return util.StopContainer(context.Background(), upgradeContainerName, 10)
+	return stopUpgradeInDocker()
 }
 
 func stopStorageAndBadgerWith(writeDesiredState, stopNode, stopBadger func() error) error {
@@ -326,8 +333,7 @@ func StatusCommandDeal() {
 		nodeStatus, _ := checkDcnodeStatus()
 		fmt.Println("dcstorage status:", statusToString(nodeStatus))
 	case "badger":
-		badgerStatus, _ := checkBadgerServiceStatus()
-		fmt.Println("badger-service status:", statusToString(badgerStatus))
+		printBadgerStatus()
 	case "chain":
 		chainStatus, _ := checkDcchainStatus()
 		fmt.Println("dcchain status:", statusToString(chainStatus))
@@ -337,8 +343,7 @@ func StatusCommandDeal() {
 	case "all":
 		nodeStatus, _ := checkDcnodeStatus()
 		fmt.Println("dcstorage status:", statusToString(nodeStatus))
-		badgerStatus, _ := checkBadgerServiceStatus()
-		fmt.Println("badger-service status:", statusToString(badgerStatus))
+		printBadgerStatus()
 		chainStatus, _ := checkDcchainStatus()
 		fmt.Println("dcchain status:", statusToString(chainStatus))
 		pccsStatus, _ := checkPccsStatus()
@@ -346,6 +351,15 @@ func StatusCommandDeal() {
 	default:
 		ShowHelp()
 	}
+}
+
+func printBadgerStatus() {
+	running, err := checkBadgerServiceStatus()
+	if err != nil {
+		fmt.Printf("badger-service status: unknown (%v)\n", err)
+		return
+	}
+	fmt.Println("badger-service status:", statusToString(running))
 }
 
 func statusToString(status bool) string {
@@ -847,9 +861,6 @@ func startDcnodeInDockerWithImage(nodeImage string) (err error) {
 	}
 	mounts := []mount.Mount{dataMount, disksMount, etcMount}
 	if config.RunningConfig.BadgerServiceEnabled {
-		if err := os.MkdirAll(badgerServiceRunDir, 0700); err != nil {
-			return fmt.Errorf("create Badger Service run directory: %w", err)
-		}
 		mounts = append(mounts, mount.Mount{
 			Type:   mount.TypeBind,
 			Source: badgerServiceRunDir,
@@ -1101,9 +1112,8 @@ func stopDcnodeInDocker() (err error) {
 }
 
 // stop dcupgrade in docker
-func stopUpgradeInDocker() {
-	ctx := context.Background()
-	util.StopContainer(ctx, upgradeContainerName, 10)
+func stopUpgradeInDocker() error {
+	return util.StopContainer(context.Background(), upgradeContainerName, 10)
 }
 
 // stop dcchain in docker

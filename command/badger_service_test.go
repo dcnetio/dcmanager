@@ -317,6 +317,33 @@ func TestReconcileBadgerServiceConfirmedStates(t *testing.T) {
 	}
 }
 
+func TestStopStorageKeepsBadgerRunning(t *testing.T) {
+	var stopped []string
+	base := "/v" + testDockerAPIVersion + "/containers/"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base+"json":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `[{"Id":"node","Names":["/dcstorage"]},{"Id":"badger","Names":["/badger-service"]},{"Id":"upgrade","Names":["/dcupgrade"]}]`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/stop"):
+			stopped = append(stopped, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("DOCKER_HOST", server.URL)
+	t.Setenv("DOCKER_API_VERSION", testDockerAPIVersion)
+	if err := stopStorageLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{base + "node/stop", base + "upgrade/stop"}; !reflect.DeepEqual(stopped, want) {
+		t.Fatalf("Docker stop requests = %v, want %v", stopped, want)
+	}
+}
+
 func TestStopStorageAndBadgerOrdering(t *testing.T) {
 	var calls []string
 	callback := func(name string, err error) func() error {
@@ -381,6 +408,12 @@ func TestCheckUnixSocketListeningRejectsRegularFile(t *testing.T) {
 	}
 	if err := checkUnixSocketListening(path, time.Second); err == nil {
 		t.Fatal("regular file must not be treated as a listening Unix socket")
+	}
+	if running, err := badgerSocketStatus(path); running || err == nil {
+		t.Fatalf("invalid socket must surface a probe error: running=%v err=%v", running, err)
+	}
+	if running, err := badgerSocketStatus(filepath.Join(t.TempDir(), "missing")); running || err != nil {
+		t.Fatalf("missing socket: running=%v err=%v", running, err)
 	}
 }
 

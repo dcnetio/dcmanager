@@ -68,6 +68,7 @@ if [ -d $installdir ] && [ -d $installdir/bin ]; then
     done
     # Image layers and named volumes may contain operator data or be shared.
     echo 'Keeping Docker images, volumes, and node data for recovery.'
+    rm -f /etc/tmpfiles.d/dcnetio-badger.conf
     rm -f /etc/systemd/system/dc.service
     systemctl daemon-reload
     rm -f "$installdir/bin/dc" "$installdir/bin/uninstall.sh"

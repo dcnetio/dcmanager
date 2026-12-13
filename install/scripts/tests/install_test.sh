@@ -34,6 +34,10 @@ sed() {
     fi
 }
 flock() { :; }
+systemd-tmpfiles() {
+    [[ "$1" == --create && "$2" == "$test_root/etc/tmpfiles.d/dcnetio-badger.conf" ]] &&
+        grep -Fxq 'd /run/dcnetio 2710 root dcnetio -' "$2"
+}
 systemctl() {
     printf 'systemctl %s\n' "$*" >> "$test_calls"
     if [[ "$1" == is-active && "$*" != *dc.service ]]; then return 0; fi

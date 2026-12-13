@@ -185,6 +185,23 @@ func TestUpgradePreparationStopStartInvalidatesRevision(t *testing.T) {
 	}
 }
 
+func TestLifecycleStateSharedWithDaemon(t *testing.T) {
+	dir := t.TempDir()
+	lock, state := filepath.Join(dir, "lock"), filepath.Join(dir, "state")
+	if err := storageLifecycleWith(lock, state, "start", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{lock, state, state + ".generation"} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0660 {
+			t.Fatalf("%s mode = %v, want group read/write", path, info.Mode())
+		}
+	}
+}
+
 func TestLifecycleRevisionWriteFailureFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	lockPath, statePath := filepath.Join(dir, "lock"), filepath.Join(dir, "state")

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/dcnetio/dc/config"
@@ -139,12 +140,6 @@ func startBadgerServiceInDocker() error {
 	badgerCfg, err := readDcstorageBadgerConfig()
 	if err != nil {
 		return err
-	}
-	if err := os.MkdirAll(badgerServiceRunDir, 0700); err != nil {
-		return fmt.Errorf("create badger service run directory: %w", err)
-	}
-	if err := os.Chmod(badgerServiceRunDir, 0700); err != nil {
-		return fmt.Errorf("secure badger service run directory: %w", err)
 	}
 	hostConfig := badgerServiceHostConfig(mode)
 	containerConfig := badgerServiceContainerConfig(mode, image, badgerCfg.BadgerService.Socket, badgerCfg.BadgerService.IPFSLitePath)
@@ -281,10 +276,16 @@ func checkBadgerServiceStatus() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err := checkUnixSocketListening(cfg.BadgerService.Socket, 500*time.Millisecond); err != nil {
-		// A failed or timed-out UDS probe confirms that the service is not
-		// currently accepting requests, so reconciliation may recover it.
+	return badgerSocketStatus(cfg.BadgerService.Socket)
+}
+
+func badgerSocketStatus(path string) (bool, error) {
+	err := checkUnixSocketListening(path, 500*time.Millisecond)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	return true, nil
 }

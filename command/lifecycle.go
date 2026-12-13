@@ -28,8 +28,14 @@ func withLifecycleLock(path string, transition func() error) error {
 	defer file.Close()
 	// The installer runs the daemon as dcnetio and makes the data directory
 	// setgid so the daemon and regular dcnetio users can share the lock.
-	if err := file.Chmod(0660); err != nil {
-		return fmt.Errorf("set storage lifecycle lock permissions: %w", err)
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm() != 0660 {
+		if err := file.Chmod(0660); err != nil {
+			return fmt.Errorf("set storage lifecycle lock permissions: %w", err)
+		}
 	}
 	for {
 		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
@@ -55,7 +61,7 @@ func storageLifecycleValidatedWith(lockPath, statePath, desired string, validate
 			if err := writeStorageRevision(statePath + ".generation"); err != nil {
 				return err
 			}
-			if err := os.WriteFile(statePath, []byte(desired), 0644); err != nil {
+			if err := writeLifecycleFile(statePath, desired); err != nil {
 				return fmt.Errorf("write storage desired state: %w", err)
 			}
 		} else {
@@ -145,12 +151,19 @@ func writeStorageRevision(path string) error {
 	if _, err := rand.Read(token); err != nil {
 		return fmt.Errorf("generate storage revision: %w", err)
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".generation-*")
+	return writeLifecycleFile(path, hex.EncodeToString(token))
+}
+
+func writeLifecycleFile(path, value string) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".lifecycle-*")
 	if err != nil {
-		return fmt.Errorf("create storage revision: %w", err)
+		return fmt.Errorf("create temporary file for %s: %w", path, err)
 	}
 	defer os.Remove(file.Name())
-	if _, err = file.WriteString(hex.EncodeToString(token)); err == nil {
+	if err = file.Chmod(0660); err == nil {
+		_, err = file.WriteString(value)
+	}
+	if err == nil {
 		err = file.Sync()
 	}
 	closeErr := file.Close()
@@ -161,7 +174,7 @@ func writeStorageRevision(path string) error {
 		err = os.Rename(file.Name(), path)
 	}
 	if err != nil {
-		return fmt.Errorf("write storage revision: %w", err)
+		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil
 }
