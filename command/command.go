@@ -636,19 +636,17 @@ func checkDcDeamonStatusDc() (status bool, err error) {
 }
 
 // Get the command status of dcnode. The background service will automatically start dcnode only when dcnode is running.
-func checkDcnodeCmdState() (status bool) {
-	status = false
-	//read content from .cmdstate
-	content, err := os.ReadFile(runCmdStateFilepath)
-	if err != nil {
-		return
+func checkDcnodeCmdState() bool {
+	started, err := storageStartRequested(runCmdStateFilepath)
+	return err == nil && started
+}
+
+func storageStartRequested(path string) (bool, error) {
+	state, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-	//get cmdstate from .cmdstate
-	cmdstate := string(content)
-	if cmdstate == "start" {
-		status = true
-	}
-	return
+	return string(state) == "start", err
 }
 
 // Set the command status of dcnode
@@ -714,35 +712,60 @@ func daemonCommandDeal() {
 	// Start upgrade and persistence dependency supervision.
 	upgradeTicker := time.NewTicker(time.Minute * 5)
 	dependencyTicker := time.NewTicker(10 * time.Second)
-	worker := newUpgradeWorker()
 	defer upgradeTicker.Stop()
 	defer dependencyTicker.Stop()
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(quit)
+	runDaemonChecks(runCmdStateFilepath, upgradeTicker.C, dependencyTicker.C, quit, upgradeDeal, reconcileBadgerServiceInstance)
+	os.Remove(daemonFilepath)
+	os.Exit(1)
+}
+
+func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time.Time, quit <-chan os.Signal,
+	upgrade func(string, *versionFailureState, bool) error, reconcile func() error,
+) {
+	worker := newUpgradeWorker()
+	check := func(startup bool) {
+		now := time.Now()
+		if worker.running || now.Before(worker.nextUpgradeAt) {
+			return
+		}
+		started, err := storageStartRequested(statePath)
+		if err != nil {
+			log.Errorf("read dcstorage desired state: %v", err)
+			return
+		}
+		if !started {
+			log.Info("skip dcstorage upgrade check: no storage start requested")
+			return
+		}
+		revision, err := readStorageRevision(statePath)
+		if err != nil {
+			log.Errorf("capture upgrade intent: %v", err)
+			return
+		}
+		worker.start(now, revision, func() error {
+			log.Infof("dcstorage upgrade check started startup=%t", startup)
+			return upgrade(revision, &worker.versionFailure, startup)
+		})
+	}
+
+	// The daemon has loaded manage_config.yaml and registered its signal handler.
+	// Submit the first check before waiting for the five-minute ticker.
+	check(true)
 	for {
 		select {
-		case <-dependencyTicker.C:
-			if err := reconcileBadgerServiceInstance(); err != nil {
+		case <-dependencyTicks:
+			if err := reconcile(); err != nil {
 				log.Errorf("reconcile Badger Service dependency failed: %v", err)
 			}
-		case <-upgradeTicker.C:
-			if worker.running || time.Now().Before(worker.nextUpgradeAt) {
-				continue
-			}
-			if !checkDcnodeCmdState() { //The dcnode does not have a start command, which means it is shut down manually and no background upgrade service is performed.
-				log.Info("dcnode is not start,skip upgrade")
-				continue
-			}
-			revision, revisionErr := readStorageRevision(runCmdStateFilepath)
-			if revisionErr != nil {
-				log.Errorf("capture upgrade intent: %v", revisionErr)
-				continue
-			}
-			worker.start(time.Now(), revision, func() error { return upgradeDeal(revision, time.Now, &worker.versionFailure) })
+		case <-upgradeTicks:
+			check(false)
 		case result := <-worker.results:
 			worker.running = false
 			if result.err != nil && result.err != errUpgradeRestart {
+				log.Errorf("dcstorage upgrade check failed: %v", result.err)
 				continue
 			}
 			//In order to prevent all nodes from being upgraded at the same time during the upgrade process, wait for a random period of time, and the maximum waiting time is 24 hours.
@@ -765,8 +788,7 @@ func daemonCommandDeal() {
 				log.Infof("skip stale upgrade cooldown: %v", err)
 			}
 		case <-quit:
-			os.Remove(daemonFilepath)
-			os.Exit(1)
+			return
 		}
 	}
 }
@@ -788,7 +810,7 @@ func startDcStorageNodeWithImageLocked(nodeImage string) (err error) {
 	if err != nil {
 		return
 	}
-	if needsStorageReportAgentWith(config.RunningConfig.BadgerServiceEnabled, util.IsSgx2Support()) {
+	if needsStorageReportAgentWith(config.RunningConfig.TeeReportServerImage, util.IsSgx2Support()) {
 		if err = startTeeReportServerDocker(); err != nil {
 			return fmt.Errorf("start legacy dcstorage report agent: %w", err)
 		}
@@ -1232,9 +1254,6 @@ func waitNewDcGetPeerSecret() (bool, error) {
 	return waitForPeerSecret(time.Second, 10*time.Minute, func() ([]byte, error) { return util.HttpGet(dcSecretFlagUrl) })
 }
 
-var verionLogFlag = true //Upgrade log printing flag to avoid repeated printing
-var waitEnclaveIdFlag = true
-
 type versionFailureState struct {
 	revision     string
 	firstFailure time.Time
@@ -1281,8 +1300,50 @@ func ensureUpgradeDependencies(
 	return nil
 }
 
+func selectUpgradeTarget(chain, configured *config.DcProgram, validEnclave func(string) bool) (*config.DcProgram, string, error) {
+	recommended, err := goversion.NewVersion(chain.Version)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid blockchain version: %w", err)
+	}
+	if configured.Version != "" || configured.EnclaveId != "" {
+		requested, parseErr := goversion.NewVersion(configured.Version)
+		switch {
+		case parseErr != nil || configured.EnclaveId == "":
+			log.Warn("ignoring newVersion: require a valid version and enclaveId")
+		case !recommended.LessThan(requested):
+			log.Infof("using blockchain version %s because newVersion %s is not higher", recommended, requested)
+		case !validEnclave(configured.EnclaveId):
+			log.Warnf("ignoring newVersion %s: could not verify enclaveId on chain", requested)
+		default:
+			return configured, "newVersion", nil
+		}
+	}
+	return chain, "blockchain", nil
+}
+
+func retryStartupVersion(interval, timeout time.Duration, read func() error) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		time.Sleep(interval)
+		err := read()
+		if err == nil || time.Until(deadline) < interval {
+			return err
+		}
+	}
+}
+
+func verifyUpgradedStorage(version, enclaveID string, target *config.DcProgram, tee bool, stop func() error) error {
+	if version != target.Version {
+		return fmt.Errorf("dcstorage version mismatch: running=%s target=%s", version, target.Version)
+	}
+	if tee && enclaveID != target.EnclaveId {
+		return errors.Join(errors.New("upgraded dcstorage enclaveId does not match target"), stop())
+	}
+	return nil
+}
+
 // dcstorage 程序升级处理
-func upgradeDeal(revision string, now func() time.Time, versionFailure *versionFailureState) (err error) {
+func upgradeDeal(revision string, versionFailure *versionFailureState, startup bool) (err error) {
 	//Determine whether the current dcstorage is running, if not, start dcstorage
 	err = upgradeTransition(revision, func() error {
 		return ensureUpgradeDependencies(checkDcnodeStatus, checkPccsStatus, startDcStorageNodeLocked, runPccsInDocker)
@@ -1293,56 +1354,55 @@ func upgradeDeal(revision string, now func() time.Time, versionFailure *versionF
 	//Get the version and enclaveid of the currently running dcstorage
 	version, enclaveId, err := getVersionByHttpGet(dcStorageListenPort)
 	if err != nil {
-		if waitEnclaveIdFlag {
-			log.Info("wait dcstorage to start")
-			waitEnclaveIdFlag = false
+		needHelper := versionFailure.record(time.Now(), revision, true)
+		if startup {
+			// Only poll the read-only endpoint during cold start. Never repeat
+			// container transitions or hold the lifecycle lock while waiting.
+			log.Info("waiting for dcstorage /version, retrying every 10s for up to 2m")
+			err = retryStartupVersion(10*time.Second, 2*time.Minute, func() error {
+				version, enclaveId, err = getVersionByHttpGet(dcStorageListenPort)
+				return err
+			})
+			if err == nil {
+				// A stop or reconfiguration during startup invalidates this check.
+				err = upgradeTransition(revision, func() error { return nil })
+				if err != nil {
+					return err
+				}
+			}
 		}
-		if versionFailure.record(now(), revision, true) && storageUsesTEE() {
-			log.Errorf("get dcstorage version info fail,err: %v", err)
-			//Start dcupgrade
-			err = upgradeTransition(revision, startDcupgradeInDocker)
+		if err != nil {
+			if needHelper && storageUsesTEE() {
+				if helperErr := upgradeTransition(revision, startDcupgradeInDocker); helperErr != nil {
+					return errors.Join(err, helperErr)
+				}
+			}
+			return fmt.Errorf("read dcstorage version: %w", err)
 		}
-		return
 	}
-	versionFailure.record(now(), revision, false)
-	if !waitEnclaveIdFlag {
-		log.Infof("dcstorage is running,version: %s,enclaveid: %s", version, enclaveId)
-	}
-	waitEnclaveIdFlag = true
+	versionFailure.record(time.Now(), revision, false)
+	log.Infof("dcstorage upgrade check current=%s configured=%s, checking blockchain", version, config.RunningConfig.NewVersion.Version)
 	//Get the latest configured node enclaveid on the blockchain
 	programInfo, err := blockchain.GetConfigedDcStorageInfo()
 	if err != nil {
 		log.Errorf("get dcstorage version info from blockchain fail,err: %v", err)
 		return
 	}
-	bcVersion, err := goversion.NewVersion(programInfo.Version)
-	if err != nil {
-		log.Errorf("invalid new version format on blockchain,err: %v", err)
-		return
-	}
-	//Verify the enclaveid configured on the obtained chain
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if config.RunningConfig.NewVersion.Version != "" && config.RunningConfig.NewVersion.EnclaveId != "" { //If there is a new version number in the configuration file, use the version number in the configuration file (manual upgrade)
-		configNewVersion, err := goversion.NewVersion(config.RunningConfig.NewVersion.Version)
-		if err == nil && bcVersion.LessThan(configNewVersion) { //If the version number on the blockchain is smaller than the version number in the configuration file, use the version number in the configuration file (manual upgrade)
-			if blockchain.IfEnclaveIdValid(ctx, config.RunningConfig.NewVersion.EnclaveId) {
-				programInfo = &config.RunningConfig.NewVersion
-			}
-
-		}
+	programInfo, source, err := selectUpgradeTarget(programInfo, &config.RunningConfig.NewVersion, func(id string) bool {
+		return blockchain.IfEnclaveIdValid(ctx, id)
+	})
+	if err != nil {
+		return err
 	}
-	//Determine whether the enclaveid of the currently running dcstorage is consistent with the latest configured node enclaveid on the blockchain
+	log.Infof("dcstorage upgrade check current=%s target=%s source=%s", version, programInfo.Version, source)
 	if storageUsesTEE() && enclaveId == programInfo.EnclaveId {
-		if verionLogFlag {
-			log.Infof("dcstorage is the latest version")
-			verionLogFlag = false
-		}
-		return
+		log.Info("skip dcstorage upgrade: already running the target enclave")
+		return nil
 	}
-	verionLogFlag = true
 	if !blockchain.IfEnclaveIdValid(ctx, programInfo.EnclaveId) {
-		return
+		return fmt.Errorf("could not verify target enclaveId on chain for dcstorage %s", programInfo.Version)
 	}
 	//Compare the old and new version numbers to determine whether an upgrade is needed
 	localVersion, err := goversion.NewVersion(version)
@@ -1355,10 +1415,11 @@ func upgradeDeal(revision string, now func() time.Time, versionFailure *versionF
 		log.Errorf("invalid new version format,err: %v", err)
 		return
 	}
-	if !localVersion.LessThan(configedVersion) { //The local version is updated, not updated
-		log.Infof("unneed upgrade ,dcstorage localVersion: %s,   configedVersion: %s\n", localVersion, configedVersion)
-		return
+	if !localVersion.LessThan(configedVersion) {
+		log.Infof("skip dcstorage upgrade: current=%s target=%s", localVersion, configedVersion)
+		return nil
 	}
+	log.Infof("starting dcstorage upgrade current=%s target=%s source=%s", localVersion, configedVersion, source)
 	tagUrl := programInfo.OriginUrl
 	imageLoadSuccess := false
 	//Obtain the image of the upgrade assistant program. If it exists in the DC network, use the image in the DC network. Otherwise, use the image corresponding to the registry in the configuration file.
@@ -1459,8 +1520,8 @@ func upgradeDeal(revision string, now func() time.Time, versionFailure *versionF
 		log.Errorf("upgrade-startDcStorageNode fail,err: %v", err)
 		return
 	}
-	log.Info("wait new version to get peer secret")
 	if storageUsesTEE() {
+		log.Info("wait new version to get peer secret")
 		// Wait for the new version of dcstorage to successfully obtain the node key
 		_, err = waitNewDcGetPeerSecret()
 		if err != nil {
@@ -1474,9 +1535,8 @@ func upgradeDeal(revision string, now func() time.Time, versionFailure *versionF
 		}
 		log.Infof("new version dcstorage  get peer sceret success")
 	}
-	//Save the configuration file to ensure that the next time you start it, the new version of dcstorage will be started.
 	//Wait for dcstorage to restart successfully after obtaining the secret. Wait up to 10 minutes.
-	log.Info("wait new version dcstorage to start with secret, max wait 10 minutes...")
+	log.Info("waiting for upgraded dcstorage /version")
 	count := 0
 	for {
 		//Determine whether the new version of the program is running normally by checking the version
@@ -1491,15 +1551,13 @@ func upgradeDeal(revision string, now func() time.Time, versionFailure *versionF
 			break
 		}
 	}
-	if version != programInfo.Version {
-		log.Errorf("dcstorage version check fail,version: %s, configedVersion: %s", version, programInfo.Version)
-		return
+	if err != nil {
+		return fmt.Errorf("read upgraded dcstorage version: %w", err)
 	}
-	if enclaveId != programInfo.EnclaveId && storageUsesTEE() {
-		log.Errorf("dcstorage enclaveid check fail,enclaveId: %s, configedEnclaveId: %s", enclaveId, programInfo.EnclaveId)
-		//Stop new version of dcstorage
-		err = upgradeTransition(revision, stopDcnodeInDocker)
-		return
+	if err := verifyUpgradedStorage(version, enclaveId, programInfo, storageUsesTEE(), func() error {
+		return upgradeTransition(revision, stopDcnodeInDocker)
+	}); err != nil {
+		return err
 	}
 	log.Infof("dcstorage upgrade success,version: %s,enclaveid: %s", version, enclaveId)
 	//dc自身重启,因为启动docker容器的时候，内存会有泄漏，无法回收,所以重启后台升级服务

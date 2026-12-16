@@ -161,6 +161,11 @@ printf '%s\n' 'pccsImage: registry.example/pccs:v1' 'chainImage: registry.exampl
 : > "$command_log"
 pull_existing_images "$test_dir"
 [[ $(wc -l < "$command_log") -eq 4 ]]
+printf '%s\n' 'teeReportServerImage: ""' >> "$config_file"
+: > "$command_log"
+pull_existing_images "$test_dir"
+[[ $(wc -l < "$command_log") -eq 4 ]]
+grep -Fxq 'teeReportServerImage: ""' "$config_file"
 before=$(cksum "$config_file")
 pull_failure=1
 ! pull_existing_images "$test_dir"
@@ -211,6 +216,13 @@ for image_region in cn en; do
     [[ $(wc -l < "$command_log") -eq 5 ]]
     grep -Fxq "nodeImage: $expected_registry/dcstorage:1.2.3" "$config_file"
     grep -Fxq "teeReportServerImage: ghcr.io/dcnetio/dcteereportserver:0.1.2" "$config_file"
+
+    printf '%s\n' 'teeReportServerImage: ""' 'badgerServiceEnabled: false' > "$config_file"
+    : > "$command_log"
+    install_regional_images "$test_dir" "$expected_registry"
+    [[ $(wc -l < "$command_log") -eq 4 ]]
+    grep -Fxq 'teeReportServerImage: ""' "$config_file"
+    ! grep -q dcteereportserver "$command_log"
 done
 ! compgen -G "$test_dir/.images.*" >/dev/null
 

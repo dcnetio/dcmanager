@@ -71,10 +71,10 @@ func nativeStorageNodeWith(enabled bool, mode string, sgx2 bool) bool {
 	return mode == "native"
 }
 
-func needsStorageReportAgentWith(enabled bool, sgx2 bool) bool {
-	// Native dcstorage may still use dcteereportserver for its node identity;
-	// Badger Service native mode only disables attestation for the storage RPC.
-	return !sgx2
+func needsStorageReportAgentWith(image string, sgx2 bool) bool {
+	// An empty image leaves any existing report agent under operator control.
+	// Native Badger mode is independent of the node's report requirements.
+	return image != "" && !sgx2
 }
 
 func validateStorageHostModeWith(enabled bool, mode string, sgx2 bool) error {

@@ -58,11 +58,14 @@ replacement. The command is linked at `/usr/local/bin/dc`, leaving the system
 image-pull and service-start failures stop installation with a nonzero status.
 Docker installed through Snap must be migrated manually before installation.
 
-Installation prepares all five core images, including the report agent, before
-writing the resolved image references. Both domestic and international branches
-use the same validation and failure handling. The report agent uses the exact
-`teeReportServerImage` reference (default `ghcr.io/dcnetio/dcteereportserver:0.1.2`),
-without assuming the domestic mirror publishes it or a `latest` tag. Badger Service retains its explicit
+Set `teeReportServerImage: ""` in `manage_config.yaml` to skip pulling the
+report image and managing the report container during storage startup and
+automatic upgrades. An existing report container keeps its current state.
+If the field is omitted, DCManager retains the legacy default
+`ghcr.io/dcnetio/dcteereportserver:0.1.2`. A nonempty value selects the exact
+image for hosts without SGX2. On those hosts, DCStorage with `teeFlag: true`
+still needs a reachable report agent (default `127.0.0.1:8886`).
+Badger Service retains its explicit
 configured pin and is never upgraded implicitly.
 
 Reinstallation stops the maintenance daemon, serializes configuration replacement

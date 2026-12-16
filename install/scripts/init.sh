@@ -192,7 +192,7 @@ function get_docker_newesttag_list(){
 
 
 function read_config_scalar(){
-    awk -v key="$2" -v quote="'" '
+    awk -v key="$2" -v missing="${3:-}" -v quote="'" '
         $0 ~ "^[[:space:]]*" key "[[:space:]]*:" {
             count++
             value = $0
@@ -209,12 +209,13 @@ function read_config_scalar(){
                 sub(/[[:space:]]+#.*$/, "", value)
                 sub(/[[:space:]]+$/, "", value)
             }
-            if (value == "" || value ~ /[[:space:]"\047\\]/) invalid = 1
+            if ((value == "" && key != "teeReportServerImage") || value ~ /[[:space:]"\047\\]/) invalid = 1
             result = value
         }
         END {
             if (count > 1 || invalid) exit 1
             if (count == 1) print result
+            else if (missing != "") print missing
         }
     ' "$1"
 }
@@ -319,8 +320,8 @@ function install_regional_images(){
             dcteereportserver) field=teeReportServerImage ;;
         esac
         if [[ "$name" == dcteereportserver ]]; then
-            image=$(read_config_scalar "$staged/manage_config.yaml" teeReportServerImage) || { rm -rf "$staged"; return 1; }
-            image="${image:-ghcr.io/dcnetio/dcteereportserver:0.1.2}"
+            image=$(read_config_scalar "$staged/manage_config.yaml" teeReportServerImage ghcr.io/dcnetio/dcteereportserver:0.1.2) || { rm -rf "$staged"; return 1; }
+            [[ -n "$image" ]] || continue
         else
             get_docker_newesttag_list "dcnetio/$name"
             image="$image_registry/$name:$newest_docker_tag"

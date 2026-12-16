@@ -92,13 +92,17 @@ func ReadConfigFrom(path string) (*DcManageConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read manager config %q: %w", path, err)
 	}
-	localconfig := &DcManageConfig{}
+	// A missing field keeps the legacy default. An explicit empty string
+	// opts out of managing the report container, including after an upgrade.
+	localconfig := &DcManageConfig{TeeReportServerImage: defaultTeeReportServerImage}
 	err = yaml.Unmarshal(yamlFile, localconfig)
 	if err != nil {
 		return nil, fmt.Errorf("parse manager config %q: %w", path, err)
 	}
-	if localconfig.TeeReportServerImage == "" {
-		localconfig.TeeReportServerImage = defaultTeeReportServerImage
+	// yaml.Marshal writes a nil slice as []. Keep the startup snapshot
+	// stable when an upgrade saves nodeImage with mirrCids omitted.
+	if localconfig.NewVersion.MirrCids == nil {
+		localconfig.NewVersion.MirrCids = []string{}
 	}
 	if localconfig.BadgerServiceMode == "" {
 		localconfig.BadgerServiceMode = "auto"

@@ -470,3 +470,193 @@ func TestLifecycleFailedStopKeepsDesiredStateAndReleasesLock(t *testing.T) {
 		t.Fatalf("explicit start must recover: started=%t err=%v", started, err)
 	}
 }
+
+func TestDaemonChecksImmediatelyAndKeepsSupervising(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state")
+	if err := storageLifecycleWith(filepath.Join(dir, "lock"), statePath, "start", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	revision, err := readStorageRevision(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticks, dependencies := make(chan time.Time), make(chan time.Time)
+	quit := make(chan os.Signal)
+	starts := make(chan string, 3)
+	release := make(chan struct{})
+	defer close(release)
+	done := make(chan struct{})
+	supervised := make(chan struct{}, 1)
+	go func() {
+		defer close(done)
+		runDaemonChecks(statePath, ticks, dependencies, quit, func(got string, _ *versionFailureState, startup bool) error {
+			if !startup {
+				got = "periodic"
+			}
+			starts <- got
+			<-release
+			return errors.New("test worker finished")
+		}, func() error { supervised <- struct{}{}; return nil })
+	}()
+	defer func() { close(quit); <-done }()
+	select {
+	case got := <-starts:
+		if got != revision {
+			t.Fatalf("startup revision %q, want %q", got, revision)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no check before first tick")
+	}
+	ticks <- time.Now()
+	dependencies <- time.Now()
+	select {
+	case <-supervised:
+	case <-time.After(time.Second):
+		t.Fatal("dependency supervision blocked")
+	}
+	select {
+	case <-starts:
+		t.Fatal("second upgrade during startup")
+	default:
+	}
+}
+
+func TestDaemonSkipsUnsafeStartupAndChecksOnNextTick(t *testing.T) {
+	for _, tc := range []struct{ name, state, revision string }{
+		{"missing", "", ""},
+		{"stopped", "stop", ""},
+		{"malformed", "start\n", ""},
+		{"invalid revision", "start", "bad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "state")
+			if tc.state != "" {
+				if err := os.WriteFile(path, []byte(tc.state), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.revision != "" {
+				if err := os.WriteFile(path+".generation", []byte(tc.revision), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ticks, dependencies := make(chan time.Time), make(chan time.Time)
+			quit := make(chan os.Signal)
+			starts := make(chan bool, 2)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runDaemonChecks(path, ticks, dependencies, quit, func(_ string, _ *versionFailureState, startup bool) error {
+					starts <- startup
+					return errors.New("test worker finished")
+				}, func() error { return nil })
+			}()
+			defer func() { close(quit); <-done }()
+			dependencies <- time.Now() // Startup scheduling has completed.
+			if err := storageLifecycleWith(filepath.Join(dir, "lock"), path, "start", func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			ticks <- time.Now()
+			select {
+			case startup := <-starts:
+				if startup {
+					t.Fatal("unsafe startup check was submitted")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("periodic check did not resume")
+			}
+		})
+	}
+}
+
+func TestStartupVersionRetry(t *testing.T) {
+	notReady := errors.New("not ready")
+	calls := 0
+	err := retryStartupVersion(time.Millisecond, time.Second, func() error {
+		calls++
+		if calls == 1 {
+			return notReady
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	err = retryStartupVersion(time.Millisecond, time.Millisecond, func() error { return notReady })
+	if !errors.Is(err, notReady) {
+		t.Fatalf("lost version failure: %v", err)
+	}
+}
+
+func TestVerifyUpgradedStorage(t *testing.T) {
+	target := &config.DcProgram{Version: "0.1.277", EnclaveId: "target"}
+	stopFailure := errors.New("stop failed")
+	for _, tc := range []struct {
+		name, version, enclave            string
+		tee, stopFails, wantStop, wantErr bool
+	}{
+		{"native", "0.1.277", "other", false, false, false, false},
+		{"wrong version", "0.1.276", "target", false, false, false, true},
+		{"tee", "0.1.277", "target", true, false, false, false},
+		{"wrong enclave", "0.1.277", "other", true, false, true, true},
+		{"failed stop", "0.1.277", "other", true, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopped := false
+			err := verifyUpgradedStorage(tc.version, tc.enclave, target, tc.tee, func() error {
+				stopped = true
+				if tc.stopFails {
+					return stopFailure
+				}
+				return nil
+			})
+			if (err != nil) != tc.wantErr || stopped != tc.wantStop || errors.Is(err, stopFailure) != tc.stopFails {
+				t.Fatalf("stopped=%t err=%v", stopped, err)
+			}
+		})
+	}
+}
+
+func TestUpgradeConfigWithoutMirrorCIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "manage_config.yaml")
+	if err := os.WriteFile(path, []byte("newVersion:\n  version: 0.1.277\n  enclaveId: target\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.ReadConfigFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.NodeImage = "storage:0.1.277"
+	writeManagerConfig(t, path, cfg)
+	if err := validateManagerConfigSnapshot(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfiguredUpgradeTarget(t *testing.T) {
+	chain := &config.DcProgram{Version: "0.1.276", EnclaveId: "chain"}
+	for _, tc := range []struct{ version, enclave, source string }{
+		{"0.1.277", "verified", "newVersion"},
+		{"0.1.277", "unverified", "blockchain"},
+		{"0.1.277", "", "blockchain"},
+		{"0.1.276", "verified", "blockchain"},
+		{"0.1.87", "verified", "blockchain"},
+		{"invalid", "verified", "blockchain"},
+		{"", "", "blockchain"},
+	} {
+		cfg := &config.DcProgram{Version: tc.version, EnclaveId: tc.enclave}
+		target, source, err := selectUpgradeTarget(chain, cfg, func(id string) bool { return id == "verified" })
+		want := chain
+		if tc.source == "newVersion" {
+			want = cfg
+		}
+		if err != nil || source != tc.source || target != want {
+			t.Fatalf("config=%+v target=%+v source=%s err=%v", cfg, target, source, err)
+		}
+	}
+	if _, _, err := selectUpgradeTarget(&config.DcProgram{}, chain, func(string) bool { return true }); err == nil {
+		t.Fatal("accepted invalid chain recommendation")
+	}
+}

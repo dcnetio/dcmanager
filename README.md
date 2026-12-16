@@ -59,11 +59,14 @@ replacement. The command is linked at `/usr/local/bin/dc`, leaving the system
 image-pull and service-start failures stop installation with a nonzero status.
 Docker installed through Snap must be migrated manually before installation.
 
-Installation prepares all five core images, including the report agent, before
-writing the resolved image references. Both domestic and international branches
-use the same validation and failure handling. The report agent uses the exact
-`teeReportServerImage` reference (default `ghcr.io/dcnetio/dcteereportserver:0.1.2`),
-without assuming the domestic mirror publishes it or a `latest` tag. Badger Service retains its explicit
+Set `teeReportServerImage: ""` in `manage_config.yaml` to skip pulling the
+report image and managing the report container during storage startup and
+automatic upgrades. An existing report container keeps its current state.
+If the field is omitted, DCManager retains the legacy default
+`ghcr.io/dcnetio/dcteereportserver:0.1.2`. A nonempty value selects the exact
+image for hosts without SGX2. On those hosts, DCStorage with `teeFlag: true`
+still needs a reachable report agent (default `127.0.0.1:8886`).
+Badger Service retains its explicit
 configured pin and is never upgraded implicitly.
 
 Reinstallation stops the maintenance daemon, serializes configuration replacement
@@ -128,6 +131,23 @@ node replacement checks the image locally before stopping storage and leaves a
 healthy Badger Service running. Docker recreation also checks the replacement
 image locally before removing an existing container; it does not pull images.
 
+After editing `/opt/dcnetio/etc/manage_config.yaml`, run
+`sudo systemctl restart dc.service`. When storage is marked `start`, the daemon
+immediately checks for a dcstorage upgrade and keeps its five-minute schedule.
+If the local version endpoint is still starting, it retries that read every ten
+seconds for about two minutes. A manual stop remains in effect.
+
+A manual target in `newVersion` takes precedence only if its version exceeds
+the chain recommendation and its enclave ID can be verified on chain.
+Otherwise the chain recommendation applies. The target must be newer than
+the running version. A matching TEE enclave also skips replacement.
+`nodeImage` is the startup image. Changing it alone does not request an upgrade.
+
+Follow `sudo tail -F /opt/dcnetio/log` for the current version, target and
+source, then look for `dcstorage upgrade success`, a skip reason or a failure.
+Check the running version with `dc uniqueid`. Restarting the manager alone
+does not confirm a successful storage upgrade.
+
 The daemon runs at most one upgrade worker at a time and receives its result on
 a one-slot buffered channel. Downloads and key-transfer waits leave the main
 select available for dependency supervision and quit signals. The main loop
@@ -191,6 +211,8 @@ replacement or serialize preparations across different daemon processes.
   ```
 
 ### Manage Badger Service
+
+[中文升级指南：修复 `/run/dcnetio` 缺失并设置开机自动创建](docs/badger-service-upgrade.zh-CN.md)
 
 Badger Service support is backward compatible and disabled by default. Enable it in both configuration files after validating the service enclave identity and testing datastore takeover on a production snapshot:
 

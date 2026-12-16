@@ -38,13 +38,21 @@ func TestStorageLaunchModeCompatibility(t *testing.T) {
 			if got := nativeStorageNodeWith(test.enabled, test.mode, test.sgx2); got != test.native {
 				t.Fatalf("native = %v, want %v", got, test.native)
 			}
-			if got := needsStorageReportAgentWith(test.enabled, test.sgx2); got != test.agent {
+			if got := needsStorageReportAgentWith("registry.example/report:v1", test.sgx2); got != test.agent {
 				t.Fatalf("agent = %v, want %v", got, test.agent)
 			}
 			if err := validateStorageHostModeWith(test.enabled, test.mode, test.sgx2); (err != nil) != test.invalid {
 				t.Fatalf("host validation = %v", err)
 			}
 		})
+	}
+}
+
+func TestEmptyReportImageSkipsContainer(t *testing.T) {
+	for _, sgx2 := range []bool{true, false} {
+		if needsStorageReportAgentWith("", sgx2) {
+			t.Fatalf("empty image must skip report container, sgx2=%t", sgx2)
+		}
 	}
 }
 
