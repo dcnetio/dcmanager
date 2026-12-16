@@ -3,10 +3,16 @@ package command
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -270,6 +276,7 @@ func TestUpgradeWorkerBufferedResultAndCooldown(t *testing.T) {
 	}
 	worker.running = false
 	now := time.Now()
+	worker.cooldownRevision = "revision"
 	worker.nextUpgradeAt = now.Add(time.Hour)
 	if worker.start(now, "revision", func() error { return nil }) {
 		t.Fatal("cooldown ignored")
@@ -649,7 +656,7 @@ func TestConfiguredUpgradeTarget(t *testing.T) {
 		{"", "", "blockchain"},
 	} {
 		cfg := &config.DcProgram{Version: tc.version, EnclaveId: tc.enclave}
-		target, source, err := selectUpgradeTarget(chain, cfg, func(id string) bool { return id == "verified" })
+		target, source, err := selectUpgradeTarget(chain, cfg, func(id string) (bool, error) { return id == "verified", nil })
 		want := chain
 		if tc.source == "newVersion" {
 			want = cfg
@@ -658,7 +665,7 @@ func TestConfiguredUpgradeTarget(t *testing.T) {
 			t.Fatalf("config=%+v target=%+v source=%s err=%v", cfg, target, source, err)
 		}
 	}
-	if _, _, err := selectUpgradeTarget(&config.DcProgram{}, chain, func(string) bool { return true }); err == nil {
+	if _, _, err := selectUpgradeTarget(&config.DcProgram{}, chain, func(string) (bool, error) { return true, nil }); err == nil {
 		t.Fatal("accepted invalid chain recommendation")
 	}
 }
@@ -745,5 +752,145 @@ func TestUpgradeWorkerCooldownLookup(t *testing.T) {
 	close(release)
 	if result := <-worker.results; result.cooldownMax != time.Hour || result.revision != "revision" || result.err != nil {
 		t.Fatalf("wrong result: %+v", result)
+	}
+}
+
+func TestCooldownDoesNotSurviveNewStorageIntent(t *testing.T) {
+	for _, prior := range []string{"", "old"} {
+		worker := newUpgradeWorker()
+		now := time.Now()
+		worker.cooldownRevision = prior
+		worker.nextUpgradeAt = now.Add(24 * time.Hour)
+		if worker.start(now, prior, func() error { return nil }) {
+			t.Fatal("ignored current cooldown")
+		}
+		if !worker.start(now, "new", func() error { return nil }) {
+			t.Fatal("old cooldown blocked fresh intent")
+		}
+		if result := <-worker.results; result.revision != "new" || !worker.nextUpgradeAt.IsZero() {
+			t.Fatal("stale cooldown after new start")
+		}
+	}
+}
+
+func TestUpgradeRPCErrorDoesNotSelectFallback(t *testing.T) {
+	chain := &config.DcProgram{Version: "0.1.276", EnclaveId: "old"}
+	request := &config.DcProgram{Version: "0.1.277", EnclaveId: "new"}
+	target, _, err := selectUpgradeTarget(chain, request, func(string) (bool, error) { return false, context.DeadlineExceeded })
+	if target != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("target=%v err=%v", target, err)
+	}
+}
+
+func TestImageStreamRejectsFailuresAfterProgress(t *testing.T) {
+	for _, tc := range []struct {
+		stream  string
+		wantErr bool
+	}{
+		{`{"status":"Pulling"}{"status":"Downloaded"}`, false},
+		{`{"stream":"Loaded image: storage:1"}`, false},
+		{`{"status":"Pulling"}{"error":"disk full"}`, true},
+		{`{"stream":"loading"}{"errorDetail":{"message":"bad archive"}}`, true},
+		{`{"status":"Pulling"}{"error":`, true},
+		{"", true}, {"null", true}, {"{}", true},
+	} {
+		if err := checkImageStream(strings.NewReader(tc.stream)); (err != nil) != tc.wantErr {
+			t.Fatalf("stream=%s err=%v", tc.stream, err)
+		}
+	}
+}
+
+func TestUpgradeDaemonOwnPID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pid")
+	if daemonOwnsPID(path) {
+		t.Fatal("missing PID file")
+	}
+	if err := claimDaemonPID(path); err != nil {
+		t.Fatal(err)
+	}
+	if !daemonOwnsPID(path) {
+		t.Fatal("missing PID after claim")
+	}
+	if err := claimDaemonPID(path); err != nil {
+		t.Fatalf("re-exec refused: %v", err)
+	}
+	for _, pid := range []int{os.Getpid(), os.Getppid()} {
+		if err := os.WriteFile(path, []byte(strconv.Itoa(pid)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if daemonOwnsPID(path) != (pid == os.Getpid()) {
+			t.Fatalf("pid=%d", pid)
+		}
+		if pid != os.Getpid() && claimDaemonPID(path) == nil {
+			t.Fatal("claimed PID of another live process")
+		}
+	}
+}
+
+func TestDockerImageStreamHTTP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.tar")
+	if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/images/create"):
+				io.WriteString(w, `{"status":"Downloaded"}`)
+			case strings.HasSuffix(r.URL.Path, "/images/load"):
+				io.Copy(io.Discard, r.Body)
+				io.WriteString(w, `{"stream":"Loaded image: example/storage:1"}`)
+			default:
+				t.Errorf("unexpected request: %s", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			if fail {
+				io.WriteString(w, `{"errorDetail":{"message":"no space"}}`)
+			}
+		}))
+		t.Setenv("DOCKER_HOST", srv.URL)
+		t.Setenv("DOCKER_API_VERSION", testDockerAPIVersion)
+		pullErr := pullDcStorageNodeImage("example/storage:1")
+		loadErr := loadDcStorageImage(context.Background(), path)
+		srv.Close()
+		if (pullErr != nil) != fail || (loadErr != nil) != fail {
+			t.Fatalf("fail=%t pull=%v load=%v", fail, pullErr, loadErr)
+		}
+	}
+}
+
+// Exercise the real exec boundary in a child test binary, never the service.
+func TestDaemonReexecReleasesLifecycleLock(t *testing.T) {
+	const key = "DCMANAGER_REEXEC_TEST_DIR"
+	const testArg = "-test.run=^TestDaemonReexecReleasesLifecycleLock$"
+	dir := os.Getenv(key)
+	if dir == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, exe, testArg)
+		cmd.Env = append(os.Environ(), key+"="+t.TempDir())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("re-exec failed: %v %s", err, out)
+		}
+		return
+	}
+	path := filepath.Join(dir, "pid")
+	err := withLifecycleLock(filepath.Join(dir, "lock"), func() error {
+		if daemonOwnsPID(path) {
+			return claimDaemonPID(path)
+		}
+		if err := claimDaemonPID(path); err != nil {
+			return err
+		}
+		return execCurrentProcess(testArg)
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

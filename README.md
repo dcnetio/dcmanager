@@ -139,7 +139,10 @@ seconds for about two minutes. A manual stop remains in effect.
 
 A manual target in `newVersion` takes precedence only if its version exceeds
 the chain recommendation and its enclave ID can be verified on chain.
-Otherwise the chain recommendation applies. The target must be newer than
+An unapproved ID leaves the chain recommendation in effect. If the allowlist
+cannot be read, the check fails and retries on a later tick. Chain RPCs use a
+ten-second timeout per call. A sync wait ends after one minute.
+The target must be newer than
 the running version. A matching TEE enclave also skips replacement.
 `nodeImage` is the startup image. Changing it alone does not request an upgrade.
 
@@ -147,6 +150,11 @@ Follow `sudo tail -F /opt/dcnetio/log` for the current version, target and
 source, then look for `dcstorage upgrade success`, a skip reason or a failure.
 Check the running version with `dc uniqueid`. Restarting the manager alone
 does not confirm a successful storage upgrade.
+
+The manager checks Docker's streamed pull and import responses for errors,
+including errors reported after HTTP 200. Each pull or import has a one-hour
+deadline. Before changing containers it checks the local image and validates
+the Badger configuration, then repeats those checks before stopping storage.
 
 The daemon runs at most one upgrade worker at a time and receives its result on
 a one-slot buffered channel. Downloads and key-transfer waits leave the main
@@ -158,10 +166,14 @@ check. The random delay ranges from zero to under one hour for 0–20 nodes,
 six hours for 21–100, or 24 hours for larger networks. Missing or invalid
 counts and RPC failures (including a five-second timeout) use the 24-hour
 limit. The next five-minute tick at or after the deadline can run the check.
-Native mode keeps the regular schedule. Restarting the daemon still triggers
-the immediate startup check, including after a completed replacement. On quit the daemon exits the process without waiting for the worker;
-downloads are not cancelled and the buffered result does not require a receiver.
-Lock acquisition and Docker requests have no overall deadline, so a hung Docker
+A new explicit storage start invalidates the old cooldown. Native mode keeps
+the regular schedule. A successful replacement re-executes the manager with
+the same PID. Every daemon startup checks immediately, so a simultaneous
+fleet restart can still trigger simultaneous upgrades.
+
+On quit the daemon exits the process without waiting for the worker.
+Downloads are not cancelled and the buffered result does not require a receiver.
+Lock acquisition and some Docker lifecycle requests have no overall deadline, so a hung Docker
 daemon can still delay stop and supervision during locked transitions. These
 are cooperative locks: external Docker commands, old managers, and installer
 scripts do not participate. The lock does not provide rollback after a failed

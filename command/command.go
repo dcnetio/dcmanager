@@ -402,7 +402,7 @@ func UpgradeCommandDeal() {
 		if os.Args[2] == "daemon" { //Enter daemon mode, automatically download and update dcstorage, and set it to boot and restart.
 			//Determine whether the daemon has been started
 			flag, _ := checkDcDeamonStatusDc()
-			if flag {
+			if flag && !daemonOwnsPID(daemonFilepath) {
 				log.Info("daemon is already running")
 				return
 			}
@@ -664,50 +664,48 @@ func checkPccsStatus() (bool, error) {
 	return checkContainerRunning(pccsContainerName)
 }
 
-// Background upgrade tracking processing
-func daemonCommandDeal() {
-	_, err := os.Stat(daemonFilepath)
+func daemonOwnsPID(path string) bool {
+	raw, err := os.ReadFile(path)
+	return err == nil && string(raw) == strconv.Itoa(os.Getpid())
+}
+
+func execCurrentProcess(args ...string) error {
+	exe, err := os.Executable()
 	if err != nil {
-		if os.IsNotExist(err) {
-			os.Create(daemonFilepath)
-		} else {
-			log.Errorf("check dcmanager daemon status fail,err: %v\n", err)
-			return
-		}
+		return err
 	}
-	//read content from .dcdaemon
-	content, err := os.ReadFile(daemonFilepath)
-	if err != nil {
-		log.Errorf("read .dcdaemon file error:%v\n", err)
-		return
+	return syscall.Exec(exe, append([]string{exe}, args...), os.Environ())
+}
+
+func claimDaemonPID(path string) error {
+	content, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	//check if the content is empty
-	if len(content) == 0 {
-		//write the current pid to .dcdaemon
-		err = os.WriteFile(daemonFilepath, []byte(strconv.Itoa(os.Getpid())), 0644)
-		if err != nil {
-			log.Errorf("write .dcdaemon file error:%v\n", err)
-			return
-		}
-	} else {
-		//check if the pid is running
+	if len(content) > 0 {
 		pid, err := strconv.Atoi(string(content))
 		if err != nil {
-			log.Errorf("read .dcdaemon file error:%v\n", err)
-			return
+			return fmt.Errorf("invalid daemon PID: %w", err)
 		}
-		//check if the pid is running
+		if pid == os.Getpid() {
+			return nil
+		}
 		p, err := ps.FindProcess(pid)
-		if err == nil && p != nil {
-			log.Infof("dcmanager daemon already on running\n")
-			return
-		}
-		//write the current pid to .dcdaemon
-		err = os.WriteFile(daemonFilepath, []byte(strconv.Itoa(os.Getpid())), 0644)
 		if err != nil {
-			log.Errorf("write .dcdaemon file error:%v\n", err)
-			return
+			return err
 		}
+		if p != nil {
+			return fmt.Errorf("daemon already running (PID %d)", pid)
+		}
+	}
+	return os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0644)
+}
+
+func daemonCommandDeal() {
+	// Serialize PID claims across concurrent launches. A re-exec retains its PID.
+	if err := withLifecycleLock(lifecycleLockPath, func() error { return claimDaemonPID(daemonFilepath) }); err != nil {
+		log.Errorf("claim dcmanager daemon PID: %v", err)
+		return
 	}
 	// Start upgrade and persistence dependency supervision.
 	upgradeTicker := time.NewTicker(time.Minute * 5)
@@ -734,7 +732,7 @@ func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time
 	}
 	check := func(startup bool) {
 		now := time.Now()
-		if worker.running || now.Before(worker.nextUpgradeAt) {
+		if worker.running {
 			return
 		}
 		started, err := storageStartRequested(statePath)
@@ -777,19 +775,18 @@ func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time
 			if err := upgradeTransition(result.revision, func() error {
 				if result.cooldownMax > 0 {
 					delay := randomCooldown(result.cooldownMax, rand.Int63n)
+					worker.cooldownRevision = result.revision
 					worker.nextUpgradeAt = time.Now().Add(delay)
 					log.Infof("dcstorage upgrade cooldown=%s maximum=%s, next check eligible at %s", delay, result.cooldownMax, worker.nextUpgradeAt)
 				}
 				if result.err == errUpgradeRestart {
-					cmd := exec.Command(os.Args[0], "upgrade", "daemon")
-					if err := cmd.Start(); err != nil {
-						return err
-					}
-					os.Exit(0)
+					// Replace this process in place. A fork races the old PID file and
+					// systemd may kill the child when the main process exits.
+					return execCurrentProcess("upgrade", "daemon")
 				}
 				return nil
 			}); err != nil {
-				log.Infof("skip stale upgrade cooldown: %v", err)
+				log.Warnf("could not apply dcstorage upgrade result: %v", err)
 			}
 		case <-quit:
 			return
@@ -829,11 +826,15 @@ func startDcStorageNodeLocked() (err error) {
 	return startDcStorageNodeWithImageLocked(runningNodeImage())
 }
 
-func startDcStorageNodeWithImageLocked(nodeImage string) (err error) {
-	if _, err = readDcstorageBadgerConfig(); err != nil {
+func validateStorageStartup() error {
+	if _, err := readDcstorageBadgerConfig(); err != nil {
 		return fmt.Errorf("validate Badger Service configuration: %w", err)
 	}
-	if err = validateStorageHostModeWith(config.RunningConfig.BadgerServiceEnabled, config.RunningConfig.BadgerServiceMode, util.IsSgx2Support()); err != nil {
+	return validateStorageHostModeWith(config.RunningConfig.BadgerServiceEnabled, config.RunningConfig.BadgerServiceMode, util.IsSgx2Support())
+}
+
+func startDcStorageNodeWithImageLocked(nodeImage string) (err error) {
+	if err := validateStorageStartup(); err != nil {
 		return err
 	}
 	//Determine whether pccs (docker) is already running. If it is not running, it needs to be run first.
@@ -1331,7 +1332,7 @@ func ensureUpgradeDependencies(
 	return nil
 }
 
-func selectUpgradeTarget(chain, configured *config.DcProgram, validEnclave func(string) bool) (*config.DcProgram, string, error) {
+func selectUpgradeTarget(chain, configured *config.DcProgram, validEnclave func(string) (bool, error)) (*config.DcProgram, string, error) {
 	recommended, err := goversion.NewVersion(chain.Version)
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid blockchain version: %w", err)
@@ -1343,10 +1344,15 @@ func selectUpgradeTarget(chain, configured *config.DcProgram, validEnclave func(
 			log.Warn("ignoring newVersion: require a valid version and enclaveId")
 		case !recommended.LessThan(requested):
 			log.Infof("using blockchain version %s because newVersion %s is not higher", recommended, requested)
-		case !validEnclave(configured.EnclaveId):
-			log.Warnf("ignoring newVersion %s: could not verify enclaveId on chain", requested)
 		default:
-			return configured, "newVersion", nil
+			valid, err := validEnclave(configured.EnclaveId)
+			if err != nil {
+				return nil, "", fmt.Errorf("verify newVersion enclaveId: %w", err)
+			}
+			if valid {
+				return configured, "newVersion", nil
+			}
+			log.Warnf("ignoring newVersion %s: could not verify enclaveId on chain", requested)
 		}
 	}
 	return chain, "blockchain", nil
@@ -1421,8 +1427,8 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	programInfo, source, err := selectUpgradeTarget(programInfo, &config.RunningConfig.NewVersion, func(id string) bool {
-		return blockchain.IfEnclaveIdValid(ctx, id)
+	programInfo, source, err := selectUpgradeTarget(programInfo, &config.RunningConfig.NewVersion, func(id string) (bool, error) {
+		return blockchain.CheckEnclaveID(ctx, id)
 	})
 	if err != nil {
 		return err
@@ -1432,8 +1438,15 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 		log.Info("skip dcstorage upgrade: already running the target enclave")
 		return nil
 	}
-	if !blockchain.IfEnclaveIdValid(ctx, programInfo.EnclaveId) {
-		return fmt.Errorf("could not verify target enclaveId on chain for dcstorage %s", programInfo.Version)
+	// A selected newVersion has already passed the same signature check.
+	if source == "blockchain" {
+		valid, err := blockchain.CheckEnclaveID(ctx, programInfo.EnclaveId)
+		if err != nil {
+			return fmt.Errorf("verify recommended enclaveId: %w", err)
+		}
+		if !valid {
+			return fmt.Errorf("could not verify target enclaveId on chain for dcstorage %s", programInfo.Version)
+		}
 	}
 	//Compare the old and new version numbers to determine whether an upgrade is needed
 	localVersion, err := goversion.NewVersion(version)
@@ -1480,6 +1493,11 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 			//Talk about image import obtained from DC network
 			err = loadDcStorageImage(context.Background(), savePath)
 			if err == nil {
+				err = checkUpgradeImage(tagUrl)
+			}
+			if err != nil {
+				log.Warnf("load dcstorage image from %s: %v", mCid, err)
+			} else {
 				imageLoadSuccess = true
 			}
 		}
@@ -1496,6 +1514,7 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 		// Pull the new version of dcstorage program image
 		err = pullDcStorageNodeImage(tagUrl)
 		if err != nil {
+			log.Warnf("pull preferred dcstorage image failed, trying alternate registry: %v", err)
 			if config.RunningConfig.Registry == "cn" {
 				tagUrl = programInfo.OriginUrl
 			} else {
@@ -1510,6 +1529,12 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 	}
 	//First close the upgrade assistant program. Because whether the upgrade is successful or not, the internal flag of dcupgrade will only be reset when restarting, so it must be closed first.
 	err = upgradeTransition(revision, func() error {
+		if err := checkUpgradeImage(tagUrl); err != nil {
+			return err
+		}
+		if err := validateStorageStartup(); err != nil {
+			return err
+		}
 		if err := util.StopContainer(context.Background(), upgradeContainerName, 10); err != nil {
 			return err
 		}
@@ -1531,7 +1556,10 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 	}
 	//Close the currently running dcstorage
 	err = upgradeTransition(revision, func() error {
-		if err := util.CheckLocalImage(context.Background(), tagUrl); err != nil {
+		if err := checkUpgradeImage(tagUrl); err != nil {
+			return err
+		}
+		if err := validateStorageStartup(); err != nil {
 			return err
 		}
 		if err := stopDcnodeInDocker(); err != nil {
@@ -1590,42 +1618,80 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 	}); err != nil {
 		return err
 	}
-	log.Infof("dcstorage upgrade success,version: %s,enclaveid: %s", version, enclaveId)
+	if err := upgradeTransition(revision, func() error {
+		log.Infof("dcstorage upgrade success,version: %s,enclaveid: %s", version, enclaveId)
+		return nil
+	}); err != nil {
+		return err
+	}
 	//dc自身重启,因为启动docker容器的时候，内存会有泄漏，无法回收,所以重启后台升级服务
 	return errUpgradeRestart
 }
 
-// Pull new docker image
-func pullDcStorageNodeImage(image string) (err error) {
-	//docker pull
+func checkUpgradeImage(image string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return util.CheckLocalImage(ctx, image)
+}
+
+// Docker may return HTTP 200 before reporting a failure in the JSON stream.
+func checkImageStream(body io.Reader) error {
+	decoder := json.NewDecoder(body)
+	seen := false
+	for {
+		var msg struct {
+			Error       string
+			ErrorDetail *struct{ Message string }
+			Status      string
+			Stream      string
+		}
+		err := decoder.Decode(&msg)
+		if err == io.EOF {
+			if !seen {
+				return errors.New("empty Docker image response")
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read Docker image response: %w", err)
+		}
+		if msg.Error != "" {
+			return errors.New(msg.Error)
+		}
+		if msg.ErrorDetail != nil {
+			return fmt.Errorf("Docker image error: %s", msg.ErrorDetail.Message)
+		}
+		if msg.Status != "" || msg.Stream != "" {
+			seen = true
+		}
+	}
+}
+
+func pullDcStorageNodeImage(image string) error {
 	cli, err := client.NewClientWithOpts(client.FromEnv)
 	if err != nil {
-		return
+		return err
 	}
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
 	log.Info("begin to pull new version dcstorage docker image: ", image)
-	ctx := context.Background()
-	//docker pull
 	out, err := cli.ImagePull(ctx, image, types.ImagePullOptions{})
 	if err != nil {
-		log.Errorf("pullDcStorageNodeImage-ImagePull fail,err: %v", err)
 		if out != nil {
 			out.Close()
 		}
-		return
+		return err
 	}
 	defer out.Close()
-	//docker pull
-	size, err := io.Copy(io.Discard, out)
-	if err != nil {
-		log.Errorf("pullDcStorageNodeImage-ImagePull fail,err: %v", err)
-		return
+	if err := checkImageStream(out); err != nil {
+		return fmt.Errorf("pull %s: %w", image, err)
 	}
-	log.Infof("pull new version dcstorage docker image success, image size: %d", size)
-	return
+	log.Infof("pulled dcstorage image %s", image)
+	return nil
 }
 
-// loadDcStorageImage loads dcstorage object
-func loadDcStorageImage(ctx context.Context, imagePath string) (err error) {
+func loadDcStorageImage(ctx context.Context, imagePath string) error {
 	cli, err := client.NewClientWithOpts(client.FromEnv)
 	if err != nil {
 		return err
@@ -1636,8 +1702,14 @@ func loadDcStorageImage(ctx context.Context, imagePath string) (err error) {
 		return fmt.Errorf("open Docker image archive %q: %w", imagePath, err)
 	}
 	defer imageReader.Close()
-	_, err = cli.ImageLoad(ctx, imageReader, true)
-	return err
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	response, err := cli.ImageLoad(ctx, imageReader, true)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	return checkImageStream(response.Body)
 }
 
 //Reading file method

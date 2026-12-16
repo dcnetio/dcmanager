@@ -230,11 +230,12 @@ type upgradeResult struct {
 }
 
 type upgradeWorker struct {
-	cooldownLimit  func() time.Duration
-	running        bool
-	results        chan upgradeResult
-	nextUpgradeAt  time.Time
-	versionFailure versionFailureState
+	cooldownLimit    func() time.Duration
+	running          bool
+	results          chan upgradeResult
+	nextUpgradeAt    time.Time
+	cooldownRevision string
+	versionFailure   versionFailureState
 }
 
 func newUpgradeWorker() *upgradeWorker {
@@ -242,9 +243,12 @@ func newUpgradeWorker() *upgradeWorker {
 }
 
 func (worker *upgradeWorker) start(now time.Time, revision string, upgrade func() error) bool {
-	if worker.running || now.Before(worker.nextUpgradeAt) {
+	if worker.running || (revision == worker.cooldownRevision && now.Before(worker.nextUpgradeAt)) {
 		return false
 	}
+	// A new explicit start must not inherit the previous intent's cooldown.
+	worker.nextUpgradeAt = time.Time{}
+	worker.cooldownRevision = ""
 	worker.running = true
 	go func() {
 		result := upgradeResult{revision: revision, err: upgrade()}

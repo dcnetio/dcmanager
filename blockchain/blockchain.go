@@ -5,20 +5,20 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dcnetio/dc/config"
 	gsrpc "github.com/dcnetio/go-substrate-rpc-client/v4"
+	gethrpc "github.com/dcnetio/go-substrate-rpc-client/v4/gethrpc"
+	"github.com/dcnetio/go-substrate-rpc-client/v4/rpc"
 	"github.com/dcnetio/go-substrate-rpc-client/v4/types"
 	"github.com/dcnetio/go-substrate-rpc-client/v4/types/codec"
 	"github.com/dcnetio/gothreads-lib/core/thread"
-	logging "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	mbase "github.com/multiformats/go-multibase"
 )
-
-var log = logging.Logger("dcmanager")
 
 // Threaddb log information
 type Loginfo struct {
@@ -69,58 +69,77 @@ type EnclaveIdInfo struct {
 	Signature   []byte //Hexadecimal representation of signature sign(EnclaveId)
 }
 
+const chainRPCTimeout = 10 * time.Second
+
+// The SDK uses context.Background for storage, metadata and system calls.
+// Cap individual requests, including the metadata read inside rpc.NewRPC.
+type chainClient struct {
+	*gethrpc.Client
+	url string
+}
+
+func (c *chainClient) URL() string { return c.url }
+func (c *chainClient) Call(result any, method string, args ...any) error {
+	return c.CallContext(context.Background(), result, method, args...)
+}
+func (c *chainClient) CallContext(ctx context.Context, result any, method string, args ...any) error {
+	ctx, cancel := context.WithTimeout(ctx, chainRPCTimeout)
+	defer cancel()
+	return c.Client.CallContext(ctx, result, method, args...)
+}
+
+var chainMu sync.Mutex
 var gChainApi *gsrpc.SubstrateAPI
 var gMeta *types.Metadata
 
-// Get connected to the blockchain
-func GetChainApi() (chainApi *gsrpc.SubstrateAPI, meta *types.Metadata, err error) {
+func GetChainApi() (*gsrpc.SubstrateAPI, *types.Metadata, error) {
+	chainMu.Lock()
+	defer chainMu.Unlock()
 	if gChainApi != nil && gMeta != nil {
-		chainApi = gChainApi
-		meta = gMeta
-		return
+		return gChainApi, gMeta, nil
 	}
-	//Connect to the blockchain
-	chainApi, err = gsrpc.NewSubstrateAPI(config.RunningConfig.ChainWsUrl)
+	url := config.RunningConfig.ChainWsUrl
+	ctx, cancel := context.WithTimeout(context.Background(), chainRPCTimeout)
+	defer cancel()
+	conn, err := gethrpc.DialContext(ctx, url)
 	if err != nil {
-		log.Errorf("Cann't connect to blockchain,please check chainWsUrl in /opt/dcnetio/etc/manage_config.yaml is correct.err: %v", err)
-		return
+		return nil, nil, fmt.Errorf("connect to blockchain: %w", err)
 	}
-	meta, err = chainApi.RPC.State.GetMetadataLatest()
+	c := &chainClient{Client: conn, url: url}
+	api, err := rpc.NewRPC(c)
 	if err != nil {
-		log.Errorf("Cann't get meta from blockchain,err: %v", err)
-		return
+		c.Close()
+		return nil, nil, fmt.Errorf("initialize blockchain RPC: %w", err)
 	}
-	gChainApi = chainApi
+	meta, err := api.State.GetMetadataLatest()
+	if err != nil {
+		c.Close()
+		return nil, nil, fmt.Errorf("read blockchain metadata: %w", err)
+	}
+	gChainApi = &gsrpc.SubstrateAPI{RPC: api, Client: c}
 	gMeta = meta
-	return
+	return gChainApi, gMeta, nil
 }
 
-// Reset connection to blockchain
 func ResetChainApi() {
+	chainMu.Lock()
+	defer chainMu.Unlock()
+	if gChainApi != nil {
+		gChainApi.Client.Close()
+	}
 	gChainApi = nil
 	gMeta = nil
 }
 
-// Get the latest version of dc node program information from the blockchain
-func GetConfigedDcStorageInfo() (programInfo *config.DcProgram, err error) {
-	//Randomly select a blockchain proxy to connect to
-	var chainApi *gsrpc.SubstrateAPI
-	var meta *types.Metadata
-	ctx := context.Background()
-	//Connect to the blockchain
-	chainApi, meta, err = GetChainApi()
+func GetConfigedDcStorageInfo() (*config.DcProgram, error) {
+	api, meta, err := GetChainApi()
 	if err != nil {
 		return nil, err
 	}
-	//Wait for blockchain synchronization to complete
-	waitForChainSyncCompleted(ctx, chainApi, meta)
-	//Get information corresponding to the program version on the current blockchain
-	programInfo, err = getRecommendProgram(chainApi, meta)
-	if err != nil {
-		log.Errorf("Cann't get program info from blockchain,err: %v", err)
+	if err := waitForChainSyncCompleted(api); err != nil {
 		return nil, err
 	}
-	return
+	return getRecommendProgram(api, meta)
 }
 
 // Get program version information on the current blockchain
@@ -141,48 +160,52 @@ func getRecommendProgram(chainApi *gsrpc.SubstrateAPI, meta *types.Metadata) (pr
 	return
 }
 
-// Wait for blockchain synchronization to complete
-func waitForChainSyncCompleted(ctx context.Context, chainApi *gsrpc.SubstrateAPI, meta *types.Metadata) (err error) {
-	health, err := chainApi.RPC.System.Health()
-	if err != nil || health.IsSyncing {
-		for {
-			if err == nil && !health.IsSyncing {
-				break
-			}
-			ticker := time.NewTicker(time.Second)
-
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				health, err = chainApi.RPC.System.Health()
-				if err == nil {
-					continue
-				}
-			}
+func waitForChainSyncCompleted(api *gsrpc.SubstrateAPI) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	return waitForChainReady(ctx, time.Second, func(ctx context.Context) (bool, error) {
+		var health struct{ IsSyncing *bool }
+		if err := api.Client.CallContext(ctx, &health, "system_health"); err != nil {
+			return false, err
 		}
-	}
-	return
+		if health.IsSyncing == nil {
+			return false, fmt.Errorf("missing isSyncing in chain health")
+		}
+		return !*health.IsSyncing, nil
+	})
 }
 
-// Get the storage location information of the specified cid from the blockchain
-func GetPeerAddrsForCid(sCid string) (fileSize int64, peerAddrInfos []peer.AddrInfo, err error) {
-	//Randomly select a blockchain proxy to connect to
-	var chainApi *gsrpc.SubstrateAPI
-	var meta *types.Metadata
-	ctx := context.Background()
-	//连接区块链
-	chainApi, meta, err = GetChainApi()
+func waitForChainReady(ctx context.Context, interval time.Duration, ready func(context.Context) (bool, error)) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("wait for blockchain sync: %w", err)
+		}
+		ok, err := ready(ctx)
+		if err != nil {
+			return fmt.Errorf("read blockchain health: %w", err)
+		}
+		if ok {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("wait for blockchain sync: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func GetPeerAddrsForCid(sCid string) (int64, []peer.AddrInfo, error) {
+	api, meta, err := GetChainApi()
 	if err != nil {
 		return 0, nil, err
 	}
-	//Wait for blockchain synchronization to complete
-	fmt.Println("Wait for blockchain syncing complete")
-	waitForChainSyncCompleted(ctx, chainApi, meta)
-	fmt.Println("Blockchain syncing completed")
-	//Prompt to start obtaining storage location information
-	fmt.Println("Start to get storage location information")
-	return getPeerAddrsForCid(sCid, chainApi, meta)
+	if err := waitForChainSyncCompleted(api); err != nil {
+		return 0, nil, err
+	}
+	return getPeerAddrsForCid(sCid, api, meta)
 }
 
 // Object status query (including file and database status)
@@ -287,29 +310,34 @@ func GetTrustStoragePeers() (peerAddrInfos []peer.AddrInfo, err error) {
 	return
 }
 
-// Determine whether the encalve ID is valid
-func IfEnclaveIdValid(ctx context.Context, enclaveId string) (validFlag bool) {
-	var chainApi *gsrpc.SubstrateAPI
-	var meta *types.Metadata
-	//连接区块链
-	chainApi, meta, err := GetChainApi()
+// Distinguish an unavailable allowlist from an unapproved enclave. An RPC
+// failure must not silently switch the operator's target to the chain version.
+func CheckEnclaveID(ctx context.Context, enclaveID string) (bool, error) {
+	api, meta, err := GetChainApi()
 	if err != nil {
-		return false
+		return false, err
 	}
 	key, err := types.CreateStorageKey(meta, "DcNode", "EnclaveIds")
 	if err != nil {
-		return false
+		return false, err
 	}
-	var enclaveIdInfos []EnclaveIdInfo //Signature of each enclaveid
-	ok, err := chainApi.RPC.State.GetStorageLatest(key, &enclaveIdInfos)
-	if err != nil { //Blockchain error
-		fmt.Fprintln(os.Stderr, err.Error())
-		return false
+	var raw string
+	if err := api.Client.CallContext(ctx, &raw, "state_getStorage", key.Hex()); err != nil {
+		return false, err
 	}
-	if !ok {
-		fmt.Fprintln(os.Stderr, "get EnclaveIds object fail")
-		return false
+	var entries []EnclaveIdInfo
+	if err := codec.DecodeFromHex(raw, &entries); err != nil {
+		return false, fmt.Errorf("decode EnclaveIds: %w", err)
 	}
+	return validEnclaveSignature(enclaveID, entries), nil
+}
+
+func IfEnclaveIdValid(ctx context.Context, enclaveID string) bool {
+	valid, err := CheckEnclaveID(ctx, enclaveID)
+	return err == nil && valid
+}
+
+func validEnclaveSignature(enclaveId string, enclaveIdInfos []EnclaveIdInfo) (validFlag bool) {
 	//Generate the pubkey of the technical committee
 	_, commitPubkeyBytes, err := mbase.Decode(config.CommitBasePubkey)
 	if err != nil {
