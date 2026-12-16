@@ -726,6 +726,12 @@ func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time
 	upgrade func(string, *versionFailureState, bool) error, reconcile func() error,
 ) {
 	worker := newUpgradeWorker()
+	worker.cooldownLimit = func() time.Duration {
+		if !storageUsesTEE() {
+			return 0
+		}
+		return onlineCooldownLimit(blockchain.GetOnchainPeerNumber)
+	}
 	check := func(startup bool) {
 		now := time.Now()
 		if worker.running || now.Before(worker.nextUpgradeAt) {
@@ -768,13 +774,11 @@ func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time
 				log.Errorf("dcstorage upgrade check failed: %v", result.err)
 				continue
 			}
-			//In order to prevent all nodes from being upgraded at the same time during the upgrade process, wait for a random period of time, and the maximum waiting time is 24 hours.
-			r := rand.New(rand.NewSource(time.Now().UnixNano()))
-			randnum := r.Int31n(int32(86400))
 			if err := upgradeTransition(result.revision, func() error {
-				if storageUsesTEE() {
-					worker.nextUpgradeAt = time.Now().Add(time.Duration(randnum) * time.Second)
-					log.Infof("next upgrade check after %s", worker.nextUpgradeAt)
+				if result.cooldownMax > 0 {
+					delay := randomCooldown(result.cooldownMax, rand.Int63n)
+					worker.nextUpgradeAt = time.Now().Add(delay)
+					log.Infof("dcstorage upgrade cooldown=%s maximum=%s, next check eligible at %s", delay, result.cooldownMax, worker.nextUpgradeAt)
 				}
 				if result.err == errUpgradeRestart {
 					cmd := exec.Command(os.Args[0], "upgrade", "daemon")
@@ -791,6 +795,33 @@ func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time
 			return
 		}
 	}
+}
+
+func onlineCooldownLimit(read func(context.Context) (uint32, error)) time.Duration {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	online, err := read(ctx)
+	if err != nil {
+		log.Warnf("get online node count for upgrade cooldown failed: %v, using 24h maximum", err)
+		return 24 * time.Hour
+	}
+	log.Infof("dcstorage upgrade check online nodes=%d", online)
+	return upgradeCooldownMaximum(online)
+}
+
+func upgradeCooldownMaximum(online uint32) time.Duration {
+	switch {
+	case online <= 20:
+		return time.Hour
+	case online <= 100:
+		return 6 * time.Hour
+	default:
+		return 24 * time.Hour
+	}
+}
+
+func randomCooldown(max time.Duration, sample func(int64) int64) time.Duration {
+	return time.Duration(sample(int64(max/time.Second))) * time.Second
 }
 
 // Start dcstorage, and when the d flag is true, start the background upgrade service

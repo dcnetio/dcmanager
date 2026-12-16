@@ -224,11 +224,13 @@ func upgradeTransition(revision string, transition func() error) error {
 }
 
 type upgradeResult struct {
-	revision string
-	err      error
+	cooldownMax time.Duration
+	revision    string
+	err         error
 }
 
 type upgradeWorker struct {
+	cooldownLimit  func() time.Duration
 	running        bool
 	results        chan upgradeResult
 	nextUpgradeAt  time.Time
@@ -245,7 +247,13 @@ func (worker *upgradeWorker) start(now time.Time, revision string, upgrade func(
 	}
 	worker.running = true
 	go func() {
-		worker.results <- upgradeResult{revision: revision, err: upgrade()}
+		result := upgradeResult{revision: revision, err: upgrade()}
+		// Only a successful check that keeps this daemon alive needs a cooldown.
+		// Keep chain I/O off the supervision loop and outside the lifecycle lock.
+		if result.err == nil && worker.cooldownLimit != nil {
+			result.cooldownMax = worker.cooldownLimit()
+		}
+		worker.results <- result
 	}()
 	return true
 }

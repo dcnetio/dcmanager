@@ -153,8 +153,13 @@ a one-slot buffered channel. Downloads and key-transfer waits leave the main
 select available for dependency supervision and quit signals. The main loop
 sets the randomized SGX2 cooldown when it receives a successful result, after
 checking that the captured revision still matches the current started intent.
-A completed replacement also requests the existing daemon restart through this
-result path. On quit the daemon exits the process without waiting for the worker;
+For TEE nodes the worker reads `DcNode.OnchainPeerNumber` after a successful
+check. The random delay ranges from zero to under one hour for 0–20 nodes,
+six hours for 21–100, or 24 hours for larger networks. Missing or invalid
+counts and RPC failures (including a five-second timeout) use the 24-hour
+limit. The next five-minute tick at or after the deadline can run the check.
+Native mode keeps the regular schedule. Restarting the daemon still triggers
+the immediate startup check, including after a completed replacement. On quit the daemon exits the process without waiting for the worker;
 downloads are not cancelled and the buffered result does not require a receiver.
 Lock acquisition and Docker requests have no overall deadline, so a hung Docker
 daemon can still delay stop and supervision during locked transitions. These

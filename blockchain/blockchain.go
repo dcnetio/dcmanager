@@ -345,11 +345,26 @@ func GetOnchainPeerNumber(ctx context.Context) (num uint32, err error) {
 	if err != nil {
 		return
 	}
-	//Get node information based on pubkey
 	key, err := types.CreateStorageKey(meta, "DcNode", "OnchainPeerNumber")
 	if err != nil {
 		return
 	}
-	_, err = chainApi.RPC.State.GetStorageLatest(key, &num)
-	return
+	// GetStorageLatest uses a background context. Use the same RPC with
+	// the caller's deadline and distinguish missing storage from an encoded zero.
+	var raw string
+	if err := chainApi.Client.CallContext(ctx, &raw, "state_getStorage", key.Hex()); err != nil {
+		return 0, err
+	}
+	return decodeOnlineCount(raw)
+}
+
+func decodeOnlineCount(raw string) (uint32, error) {
+	if len(raw) != 10 || !strings.HasPrefix(raw, "0x") {
+		return 0, fmt.Errorf("missing or invalid DcNode.OnchainPeerNumber")
+	}
+	var num uint32
+	if err := codec.DecodeFromHex(raw, &num); err != nil {
+		return 0, fmt.Errorf("decode DcNode.OnchainPeerNumber: %w", err)
+	}
+	return num, nil
 }

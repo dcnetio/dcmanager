@@ -1,7 +1,9 @@
 package command
 
 import (
+	"context"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -658,5 +660,90 @@ func TestConfiguredUpgradeTarget(t *testing.T) {
 	}
 	if _, _, err := selectUpgradeTarget(&config.DcProgram{}, chain, func(string) bool { return true }); err == nil {
 		t.Fatal("accepted invalid chain recommendation")
+	}
+}
+
+func TestUpgradeCooldownMaximumByOnlineNodes(t *testing.T) {
+	tests := []struct {
+		online uint32
+		want   time.Duration
+	}{
+		{0, time.Hour},
+		{20, time.Hour},
+		{21, 6 * time.Hour},
+		{100, 6 * time.Hour},
+		{101, 24 * time.Hour},
+	}
+	for _, test := range tests {
+		if got := upgradeCooldownMaximum(test.online); got != test.want {
+			t.Fatalf("online=%d cooldown=%s, want %s", test.online, got, test.want)
+		}
+	}
+}
+
+func TestRandomCooldownIsWithinMaximum(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for _, max := range []time.Duration{time.Hour, 6 * time.Hour, 24 * time.Hour} {
+		for i := 0; i < 1000; i++ {
+			got := randomCooldown(max, r.Int63n)
+			if got < 0 || got >= max || got%time.Second != 0 {
+				t.Fatalf("cooldown=%s outside [0,%s)", got, max)
+			}
+		}
+	}
+}
+
+func TestOnlineCooldownLimit(t *testing.T) {
+	for _, tc := range []struct {
+		count uint32
+		err   error
+		want  time.Duration
+	}{
+		{0, nil, time.Hour},
+		{21, nil, 6 * time.Hour},
+		{101, nil, 24 * time.Hour},
+		{0, context.DeadlineExceeded, 24 * time.Hour},
+		{1, errors.New("unavailable"), 24 * time.Hour},
+	} {
+		got := onlineCooldownLimit(func(ctx context.Context) (uint32, error) {
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 5*time.Second {
+				t.Fatal("online count lookup missing deadline")
+			}
+			return tc.count, tc.err
+		})
+		if got != tc.want {
+			t.Fatalf("count=%d err=%v limit=%s want=%s", tc.count, tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestUpgradeWorkerCooldownLookup(t *testing.T) {
+	worker := newUpgradeWorker()
+	entered, release := make(chan struct{}), make(chan struct{})
+	worker.cooldownLimit = func() time.Duration {
+		close(entered)
+		<-release
+		return time.Hour
+	}
+	for _, err := range []error{errUpgradeRestart, errStorageStopped, errors.New("failed")} {
+		worker.start(time.Now(), "revision", func() error { return err })
+		result := <-worker.results
+		worker.running = false
+		if result.err != err || result.cooldownMax != 0 {
+			t.Fatalf("unexpected result: %+v", result)
+		}
+	}
+	worker.start(time.Now(), "revision", func() error { return nil })
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("missing online count lookup")
+	}
+	if worker.start(time.Now(), "second", func() error { return nil }) {
+		t.Fatal("concurrent check during lookup")
+	}
+	close(release)
+	if result := <-worker.results; result.cooldownMax != time.Hour || result.revision != "revision" || result.err != nil {
+		t.Fatalf("wrong result: %+v", result)
 	}
 }
