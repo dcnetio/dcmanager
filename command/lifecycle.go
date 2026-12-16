@@ -132,15 +132,15 @@ func runningNodeImage() string {
 	return managerConfigSnapshot.config.NodeImage
 }
 
-func saveRunningManagerConfig(updated *config.DcManageConfig) error {
+func (u *stagedImage) publishRunningConfig() error {
 	if err := validateRunningManagerConfig(); err != nil {
 		return err
 	}
-	if err := config.SaveConfig(updated); err != nil {
+	if err := u.publish(); err != nil {
 		return err
 	}
 	managerConfigSnapshot.Lock()
-	snapshot := *updated
+	snapshot := u.next
 	managerConfigSnapshot.config = &snapshot
 	managerConfigSnapshot.Unlock()
 	return nil

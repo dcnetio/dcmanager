@@ -768,6 +768,20 @@ func runDaemonChecks(statePath string, upgradeTicks, dependencyTicks <-chan time
 			check(false)
 		case result := <-worker.results:
 			worker.running = false
+			var pause *recoveryPause
+			if errors.As(result.err, &pause) {
+				worker.cooldownRevision = result.revision
+				worker.nextUpgradeAt = pause.until
+				log.Infof("resuming automatic upgrade cooldown until %s", pause.until)
+				continue
+			}
+			if errors.Is(result.err, errDrainRecovered) {
+				// Do not put a freshly recovered node back into drain on the next tick.
+				worker.cooldownRevision = result.revision
+				worker.nextUpgradeAt = time.Now().Add(recoveryCooldown)
+				log.Warnf("dcstorage recovered; automatic upgrade paused for one hour: %v", result.err)
+				continue
+			}
 			if result.err != nil && result.err != errUpgradeRestart {
 				log.Errorf("dcstorage upgrade check failed: %v", result.err)
 				continue
@@ -1388,6 +1402,18 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 	if err != nil {
 		return err
 	}
+	// A prior drain may have closed all business endpoints. Its recovery
+	// cannot depend on image downloads, /version or blockchain availability.
+	ticket, retryAfter, err := loadDrain(shutdownRecordPath, revision, time.Now())
+	if err != nil {
+		return err
+	}
+	if !retryAfter.IsZero() {
+		return &recoveryPause{retryAfter}
+	}
+	if ticket.id != "" {
+		return resumeStorageShutdown(revision, ticket)
+	}
 	//Get the version and enclaveid of the currently running dcstorage
 	version, enclaveId, err := getVersionByHttpGet(dcStorageListenPort)
 	if err != nil {
@@ -1554,26 +1580,29 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 			return
 		}
 	}
-	//Close the currently running dcstorage
-	err = upgradeTransition(revision, func() error {
-		if err := checkUpgradeImage(tagUrl); err != nil {
-			return err
-		}
-		if err := validateStorageStartup(); err != nil {
-			return err
-		}
-		if err := stopDcnodeInDocker(); err != nil {
-			return err
-		}
-		if err := removeDcStorageNodeInDocker(); err != nil {
-			return err
-		}
-		updatedConfig := *config.RunningConfig
-		updatedConfig.NodeImage = tagUrl
-		if err := saveRunningManagerConfig(&updatedConfig); err != nil {
-			return err
-		}
-		return startDcStorageNodeWithImageLocked(tagUrl)
+	previous := *config.RunningConfig
+	previous.NodeImage = runningNodeImage()
+	update, err := stageImage(config.Config_file_path, previous, tagUrl)
+	if err != nil {
+		return fmt.Errorf("prepare storage image configuration: %w", err)
+	}
+	defer update.discard()
+	transition := func(action func() error) error {
+		return upgradeTransition(revision, func() error {
+			if err := checkUpgradeImage(tagUrl); err != nil {
+				return err
+			}
+			if err := validateStorageStartup(); err != nil {
+				return err
+			}
+			if err := update.validate(); err != nil {
+				return err
+			}
+			return action()
+		})
+	}
+	err = stopForStorageUpgrade(version, revision, transition, func() error {
+		return update.activate(update.publishRunningConfig, startDcStorageNodeWithImageLocked)
 	})
 	if err != nil {
 		log.Errorf("upgrade-startDcStorageNode fail,err: %v", err)
@@ -1710,35 +1739,6 @@ func loadDcStorageImage(ctx context.Context, imagePath string) error {
 	}
 	defer response.Body.Close()
 	return checkImageStream(response.Body)
-}
-
-//Reading file method
-
-// Delete the docker container of dcstoragenode
-func removeDcStorageNodeInDocker() (err error) {
-	log.Infof("begin to remove old version dcstorage docker container")
-	fmt.Println("begin to remove old version dcstorage docker container")
-	cli, err := client.NewClientWithOpts(client.FromEnv)
-	if err != nil {
-		return
-	}
-	defer cli.Close()
-	//Get the docker container id of dcstorage
-	containers, err := cli.ContainerList(context.Background(), types.ContainerListOptions{All: true})
-	if err != nil {
-		return
-	}
-	for _, container := range containers {
-		for _, name := range container.Names {
-			if name == "/"+nodeContainerName {
-				return cli.ContainerRemove(context.Background(), container.ID, types.ContainerRemoveOptions{Force: true})
-			}
-		}
-
-	}
-	log.Infof("no old version dcstorage docker container")
-	fmt.Println("no old version dcstorage docker container")
-	return
 }
 
 // Determine whether the program is running by listening to the port
