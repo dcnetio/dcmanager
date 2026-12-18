@@ -39,6 +39,7 @@ const chainContainerName = "dcchain"
 const upgradeContainerName = "dcupgrade"
 const teeReportServerContainerName = "teereportserver"
 const pccsContainerName = "dcpccs"
+const pccsHealthURL = "https://localhost:8081/sgx/certification/v4/rootcacrl"
 const nodeVolume = "dcstorage"
 const pccsVolume = "dcpccs"
 const teeReportServerVolume = "teereportserver"
@@ -835,9 +836,17 @@ func randomCooldown(max time.Duration, sample func(int64) int64) time.Duration {
 	return time.Duration(sample(int64(max/time.Second))) * time.Second
 }
 
-// Start dcstorage, and when the d flag is true, start the background upgrade service
-func startDcStorageNodeLocked() (err error) {
-	return startDcStorageNodeWithImageLocked(runningNodeImage())
+func startDcStorageNodeLocked() error {
+	if err := prepareStorageDependenciesLocked(); err != nil {
+		return err
+	}
+	if err := startBadgerServiceInDocker(); err != nil {
+		return fmt.Errorf("start Badger Service dependency: %w", err)
+	}
+	if err := stopDcstorageIfBadgerInstanceChanged(); err != nil {
+		return fmt.Errorf("prepare dcstorage for Badger Service session: %w", err)
+	}
+	return startPreparedStorageLocked(runningNodeImage())
 }
 
 func validateStorageStartup() error {
@@ -847,42 +856,33 @@ func validateStorageStartup() error {
 	return validateStorageHostModeWith(config.RunningConfig.BadgerServiceEnabled, config.RunningConfig.BadgerServiceMode, util.IsSgx2Support())
 }
 
-func startDcStorageNodeWithImageLocked(nodeImage string) (err error) {
+// Shared with upgrades. This must never stop dcstorage or switch its datastore.
+func prepareStorageDependenciesLocked() error {
 	if err := validateStorageStartup(); err != nil {
 		return err
 	}
-	//Determine whether pccs (docker) is already running. If it is not running, it needs to be run first.
-	err = runPccsInDocker()
-	if err != nil {
-		return
+	if _, err := util.CreateVolume(context.Background(), nodeVolume); err != nil {
+		return err
+	}
+	if err := runPccsInDocker(); err != nil {
+		return err
 	}
 	if needsStorageReportAgentWith(config.RunningConfig.TeeReportServerImage, util.IsSgx2Support()) {
-		if err = startTeeReportServerDocker(); err != nil {
+		if err := startTeeReportServerDocker(); err != nil {
 			return fmt.Errorf("start legacy dcstorage report agent: %w", err)
 		}
 	}
-	// The persistence service only needs to have its attestation socket ready.
-	// dcstorage provisions the database key during its own startup.
-	err = startBadgerServiceInDocker()
-	if err != nil {
-		return fmt.Errorf("start Badger Service dependency: %w", err)
-	}
-	if err = stopDcstorageIfBadgerInstanceChanged(); err != nil {
-		return fmt.Errorf("prepare dcstorage for Badger Service session: %w", err)
-	}
-	//Determine whether dcstorage is already running. If it is not running, it needs to be run.
+	return nil
+}
+
+// After a drain, only launch the node and establish its Badger session.
+func startPreparedStorageLocked(nodeImage string) error {
 	if config.RunningConfig.BadgerServiceEnabled {
-		err = startDcnodeWithStableBadgerInstance(badgerServiceInstance, func() error {
+		return startDcnodeWithStableBadgerInstance(badgerServiceInstance, func() error {
 			return startDcnodeInDockerWithImage(nodeImage)
 		}, stopDcnodeInDocker, recordBadgerServiceInstance)
-	} else {
-		err = startDcnodeInDockerWithImage(nodeImage)
 	}
-	if err != nil {
-		fmt.Println("start dcstorage fail,error: ", err.Error())
-		return
-	}
-	return
+	return startDcnodeInDockerWithImage(nodeImage)
 }
 
 func startDcChain() error {
@@ -890,17 +890,8 @@ func startDcChain() error {
 	return startDcchainInDocker()
 }
 
-// start dcstorage in docker
-func startDcnodeInDocker() (err error) {
-	return startDcnodeInDockerWithImage(config.RunningConfig.NodeImage)
-}
-
 func startDcnodeInDockerWithImage(nodeImage string) (err error) {
 	ctx := context.Background()
-	_, err = util.CreateVolume(ctx, nodeVolume)
-	if err != nil {
-		return
-	}
 	logConfig := container.LogConfig{
 		Type: "json-file",
 		Config: map[string]string{
@@ -1489,124 +1480,18 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 		log.Infof("skip dcstorage upgrade: current=%s target=%s", localVersion, configedVersion)
 		return nil
 	}
-	log.Infof("starting dcstorage upgrade current=%s target=%s source=%s", localVersion, configedVersion, source)
-	tagUrl := programInfo.OriginUrl
-	imageLoadSuccess := false
-	//Obtain the image of the upgrade assistant program. If it exists in the DC network, use the image in the DC network. Otherwise, use the image corresponding to the registry in the configuration file.
-	for _, mCid := range programInfo.MirrCids {
-		//Get the backup node address where the mcid file is located
-		fileSize, addrInfos, err := blockchain.GetPeerAddrsForCid(mCid)
-		if err != nil || len(addrInfos) == 0 {
-			continue
-		}
-		tObj := &util.TransmitObj{
-			TotalSize: uint64(fileSize),
-			LogFlag:   true,
-		}
-		archive, createErr := os.CreateTemp("", "dcstorage-*.tar")
-		if createErr != nil {
-			log.Errorf("create temporary image archive: %v", createErr)
-			continue
-		}
-		savePath := archive.Name()
-		if closeErr := archive.Close(); closeErr != nil {
-			os.Remove(savePath)
-			log.Errorf("close temporary image archive: %v", closeErr)
-			continue
-		}
-		err = util.DownloadFromIpfs(mCid, "", savePath, addrInfos, time.Hour, tObj)
-		if err == nil {
-			//Talk about image import obtained from DC network
-			err = loadDcStorageImage(context.Background(), savePath)
-			if err == nil {
-				err = checkUpgradeImage(tagUrl)
-			}
-			if err != nil {
-				log.Warnf("load dcstorage image from %s: %v", mCid, err)
-			} else {
-				imageLoadSuccess = true
-			}
-		}
-		os.Remove(savePath)
-		if imageLoadSuccess {
-			break
-		}
-	}
-	if !imageLoadSuccess {
-		// Obtain the corresponding image according to the corresponding registry address in the configuration file
-		if config.RunningConfig.Registry == "cn" {
-			tagUrl = programInfo.MirrorUrl
-		}
-		// Pull the new version of dcstorage program image
-		err = pullDcStorageNodeImage(tagUrl)
-		if err != nil {
-			log.Warnf("pull preferred dcstorage image failed, trying alternate registry: %v", err)
-			if config.RunningConfig.Registry == "cn" {
-				tagUrl = programInfo.OriginUrl
-			} else {
-				tagUrl = programInfo.MirrorUrl
-			}
-			err = pullDcStorageNodeImage(tagUrl)
-			if err != nil {
-				log.Errorf("pullDcStorageNodeImage fail,err: %v", err)
-				return
-			}
-		}
-	}
-	//First close the upgrade assistant program. Because whether the upgrade is successful or not, the internal flag of dcupgrade will only be reset when restarting, so it must be closed first.
-	err = upgradeTransition(revision, func() error {
-		if err := checkUpgradeImage(tagUrl); err != nil {
-			return err
-		}
-		if err := validateStorageStartup(); err != nil {
-			return err
-		}
-		if err := util.StopContainer(context.Background(), upgradeContainerName, 10); err != nil {
-			return err
-		}
-		if storageUsesTEE() {
-			return startDcupgradeInDocker()
-		}
-		return nil
+	log.Infof("preparing dcstorage upgrade current=%s target=%s source=%s", localVersion, configedVersion, source)
+	previous := *config.RunningConfig
+	previous.NodeImage = runningNodeImage()
+	shutdown := localShutdownClient()
+	defer shutdown.http.CloseIdleConnections()
+	err = shutdown.installStorageUpgrade(version, programInfo, config.Config_file_path, previous, func(update *stagedImage) error {
+		return prepareUpgradeServices(revision, update)
+	}, func(update *stagedImage) error {
+		return shutdown.stopForStorageUpgrade(version, revision, update)
 	})
 	if err != nil {
 		return err
-	}
-	if storageUsesTEE() { //TEE upgrades require the key-transfer assistant.
-		// Wait for dcupdate to successfully obtain the node key
-		_, err = waitDcUpdateGetPeerSecret()
-		if err != nil {
-			log.Errorf("update fail,err: %v", err)
-			return
-		}
-	}
-	previous := *config.RunningConfig
-	previous.NodeImage = runningNodeImage()
-	update, err := stageImage(config.Config_file_path, previous, tagUrl)
-	if err != nil {
-		return fmt.Errorf("prepare storage image configuration: %w", err)
-	}
-	defer update.discard()
-	transition := func(action func() error) error {
-		return upgradeTransition(revision, func() error {
-			if err := checkUpgradeImage(tagUrl); err != nil {
-				return err
-			}
-			if err := validateStorageStartup(); err != nil {
-				return err
-			}
-			if err := update.validate(); err != nil {
-				return err
-			}
-			return action()
-		})
-	}
-	err = stopForStorageUpgrade(version, revision, transition, func() error {
-		return update.activate(update.publishRunningConfig, startDcStorageNodeWithImageLocked)
-	})
-	if err != nil {
-		log.Errorf("upgrade-startDcStorageNode fail,err: %v", err)
-		return
 	}
 	if storageUsesTEE() {
 		log.Info("wait new version to get peer secret")
@@ -1655,6 +1540,158 @@ func upgradeDeal(revision string, versionFailure *versionFailureState, startup b
 	}
 	//dc自身重启,因为启动docker容器的时候，内存会有泄漏，无法回收,所以重启后台升级服务
 	return errUpgradeRestart
+}
+
+// Keep all downloads, configuration writes and key-transfer waits outside
+// the shutdown handshake. A failed preparation never reaches replace.
+func (s shutdownClient) installStorageUpgrade(version string, target *config.DcProgram, path string, previous config.DcManageConfig,
+	prepare, replace func(*stagedImage) error,
+) error {
+	// A lost journal or a new start revision can hide an earlier shutdown.
+	// Never spend its remaining watchdog budget on a new download.
+	st, err := s.status(context.Background(), "")
+	if err != nil && !(errors.Is(err, errLegacyShutdown) && legacyShutdownVersion(version)) {
+		return fmt.Errorf("check dcstorage before image preparation: %w", err)
+	}
+	if err == nil && st.State != "running" {
+		return fmt.Errorf("skip image preparation: dcstorage already in state %q", st.State)
+	}
+	image, err := prepareStorageImage(target, previous.Registry)
+	if err != nil {
+		return err
+	}
+	update, err := stageImage(path, previous, image)
+	if err != nil {
+		return fmt.Errorf("prepare storage image configuration: %w", err)
+	}
+	defer update.discard()
+	if err := prepare(update); err != nil {
+		return err
+	}
+	return replace(update)
+}
+
+func prepareStorageImage(programInfo *config.DcProgram, registry string) (string, error) {
+	tagUrl := programInfo.OriginUrl
+	// Prefer an archive from the DC network, then try the configured registries.
+	for _, mCid := range programInfo.MirrCids {
+		//Get the backup node address where the mcid file is located
+		fileSize, addrInfos, err := blockchain.GetPeerAddrsForCid(mCid)
+		if err != nil || len(addrInfos) == 0 {
+			continue
+		}
+		tObj := &util.TransmitObj{
+			TotalSize: uint64(fileSize),
+			LogFlag:   true,
+		}
+		archive, createErr := os.CreateTemp("", "dcstorage-*.tar")
+		if createErr != nil {
+			log.Errorf("create temporary image archive: %v", createErr)
+			continue
+		}
+		savePath := archive.Name()
+		if closeErr := archive.Close(); closeErr != nil {
+			os.Remove(savePath)
+			log.Errorf("close temporary image archive: %v", closeErr)
+			continue
+		}
+		err = util.DownloadFromIpfs(mCid, "", savePath, addrInfos, time.Hour, tObj)
+		if err == nil {
+			err = loadDcStorageImage(context.Background(), savePath)
+			if err == nil {
+				err = checkUpgradeImage(tagUrl)
+			}
+		}
+		os.Remove(savePath)
+		if err == nil {
+			return tagUrl, nil
+		}
+		log.Warnf("prepare dcstorage image from %s: %v", mCid, err)
+	}
+	preferred, alternate := programInfo.OriginUrl, programInfo.MirrorUrl
+	if registry == "cn" {
+		preferred, alternate = alternate, preferred
+	}
+	var failures error
+	for _, image := range []string{preferred, alternate} {
+		if image == "" {
+			continue
+		}
+		err := pullDcStorageNodeImage(image)
+		if err == nil {
+			err = checkUpgradeImage(image)
+		}
+		if err == nil {
+			return image, nil
+		}
+		log.Warnf("prepare dcstorage image %s failed: %v", image, err)
+		failures = errors.Join(failures, err)
+	}
+	return "", errors.Join(errors.New("no usable dcstorage upgrade image"), failures)
+}
+
+func prepareUpgradeServices(revision string, update *stagedImage) error {
+	err := upgradeTransition(revision, func() error {
+		if err := update.validateReady(); err != nil {
+			return err
+		}
+		if err := prepareStorageDependenciesLocked(); err != nil {
+			return err
+		}
+		// Only the enabled branch is safe here. Local startup may stop
+		// dcstorage to release an old Badger Service datastore.
+		if config.RunningConfig.BadgerServiceEnabled {
+			if err := startBadgerServiceInDocker(); err != nil {
+				return err
+			}
+		}
+		// Restart the helper to reset its key-transfer flags.
+		if err := stopUpgradeInDocker(); err != nil {
+			return err
+		}
+		if storageUsesTEE() {
+			return startDcupgradeInDocker()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if storageUsesTEE() {
+		_, err = waitDcUpdateGetPeerSecret()
+		if err != nil {
+			return fmt.Errorf("prepare dcupgrade key transfer: %w", err)
+		}
+	}
+	return nil
+}
+
+// Read-only recheck before requesting shutdown and before removing the node.
+func checkUpgradeDependencies() error {
+	if err := validateStorageStartup(); err != nil {
+		return err
+	}
+	if _, err := util.HttpGetWithoutCheckCert(pccsHealthURL); err != nil {
+		return fmt.Errorf("PCCS not ready for upgrade: %w", err)
+	}
+	if needsStorageReportAgentWith(config.RunningConfig.TeeReportServerImage, util.IsSgx2Support()) {
+		running, err := checkContainerRunning(teeReportServerContainerName)
+		if err != nil || !running {
+			return errors.Join(errors.New("report agent not ready for upgrade"), err)
+		}
+	}
+	if config.RunningConfig.BadgerServiceEnabled {
+		ready, err := checkBadgerServiceStatus()
+		if err != nil || !ready {
+			return errors.Join(errors.New("Badger Service not ready for upgrade"), err)
+		}
+	} else {
+		running, err := checkContainerRunning(badgerServiceContainerName)
+		if err != nil || running {
+			return errors.Join(errors.New("cannot confirm Badger Service stopped for local storage"), err)
+		}
+	}
+	return nil
 }
 
 func checkUpgradeImage(image string) error {
@@ -1763,7 +1800,7 @@ func runPccsInDocker() (err error) {
 	//Check whether the port is already occupied
 	pid, err := GetPidWithListenPort(listenPort)
 	if err == nil && pid > 0 { //The port has been enabled, request data for testing
-		_, err = util.HttpGetWithoutCheckCert("https://localhost:8081/sgx/certification/v4/rootcacrl")
+		_, err = util.HttpGetWithoutCheckCert(pccsHealthURL)
 		if err != nil {
 			log.Errorf("Can't start pccs for 8081 port is occupied")
 		}
@@ -1804,7 +1841,7 @@ func runPccsInDocker() (err error) {
 		fmt.Println("wait for the successful startup of pccs.")
 		//wait for pccs to start
 		for i := 0; i < 10; i++ {
-			_, gerr := util.HttpGetWithoutCheckCert("https://localhost:8081/sgx/certification/v4/rootcacrl")
+			_, gerr := util.HttpGetWithoutCheckCert(pccsHealthURL)
 			if gerr == nil {
 				startFlag = true
 				break

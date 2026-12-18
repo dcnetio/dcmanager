@@ -143,6 +143,12 @@ type shutdownTicket struct {
 	deadline          time.Time
 }
 
+func legacyShutdownVersion(v string) bool {
+	version, err := goversion.NewVersion(v)
+	return err == nil && version.String() == v && strings.HasPrefix(v, "0.1.") &&
+		!version.GreaterThan(goversion.Must(goversion.NewVersion("0.1.278")))
+}
+
 func (s shutdownClient) begin(ctx context.Context, docker storageDocker, currentVersion string) (shutdownTicket, error) {
 	var ticket shutdownTicket
 	before, err := docker.ContainerInspect(ctx, nodeContainerName)
@@ -162,8 +168,7 @@ func (s shutdownClient) begin(ctx context.Context, docker storageDocker, current
 			return ticket, e
 		}
 		_, v, ok := strings.Cut(string(raw), "@")
-		version, e := goversion.NewVersion(v)
-		if !ok || e != nil || v != currentVersion || version.String() != v || !strings.HasPrefix(v, "0.1.") || version.GreaterThan(goversion.Must(goversion.NewVersion("0.1.278"))) {
+		if !ok || v != currentVersion || !legacyShutdownVersion(v) {
 			return ticket, err
 		}
 		log.Warnf("legacy dcstorage %s has no shutdown handshake, allowing 15m for SIGTERM", v)
@@ -185,6 +190,7 @@ func (s shutdownClient) begin(ctx context.Context, docker storageDocker, current
 				return ticket, fmt.Errorf("save pending shutdown before POST: %w", err)
 			}
 		}
+		log.Info("dcstorage upgrade preparation complete, requesting shutdown")
 		ack, err := s.prepare(ctx, first.Boot)
 		if err != nil {
 			// A lost POST response can leave an already draining process behind.
@@ -411,17 +417,26 @@ func localShutdownClient() shutdownClient {
 
 // The lifecycle lock protects both transitions. Release it while waiting
 // for writes, then revalidate intent, image, process and container.
-func stopForStorageUpgrade(version, revision string, transition func(func() error) error, start func() error) error {
+func (s shutdownClient) stopForStorageUpgrade(version, revision string, update *stagedImage) error {
+	transition := func(action func() error) error {
+		return upgradeTransition(revision, func() error {
+			if err := update.validateReady(); err != nil {
+				return err
+			}
+			if err := checkUpgradeDependencies(); err != nil {
+				return err
+			}
+			return action()
+		})
+	}
 	docker, err := client.NewClientWithOpts(client.FromEnv)
 	if err != nil {
 		return err
 	}
 	defer docker.Close()
-	s := localShutdownClient()
 	s.beforePost = func(pending shutdownTicket) error {
 		return rememberDrain(shutdownRecordPath, revision, pending)
 	}
-	defer s.http.CloseIdleConnections()
 	var ticket shutdownTicket
 	if err = transition(func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -449,7 +464,7 @@ func stopForStorageUpgrade(version, revision string, transition func(func() erro
 				}
 				return fmt.Errorf("dcstorage shutdown before upgrade: %w", e)
 			}
-			if e := start(); e != nil {
+			if e := update.activate(update.publishRunningConfig, startPreparedStorageLocked); e != nil {
 				if errors.Is(e, errDrainRecovered) {
 					return errors.Join(e, rememberRecovery(shutdownRecordPath, revision, time.Now()))
 				}

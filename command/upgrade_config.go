@@ -72,6 +72,14 @@ func (u *stagedImage) discard() {
 		_ = os.Remove(u.temp)
 	}
 }
+
+func (u *stagedImage) validateReady() error {
+	if err := checkUpgradeImage(u.next.NodeImage); err != nil {
+		return err
+	}
+	return u.validate()
+}
+
 func (u *stagedImage) validate() error {
 	if err := validateManagerConfigSnapshot(u.path, &u.previous); err != nil {
 		return err
