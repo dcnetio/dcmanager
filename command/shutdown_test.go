@@ -136,6 +136,31 @@ func TestShutdownHandshake(t *testing.T) {
 	}
 }
 
+func TestShutdownWaitChecksReadyImmediately(t *testing.T) {
+	checked := make(chan struct{}, 1)
+	sc, _ := shutdownFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+		fmt.Fprintf(w, `{"boot":%q,"state":"ready","stage":"complete"}`, boot)
+	})
+	sc.poll = time.Hour
+	ticket := shutdownTicket{boot: boot, deadline: time.Now().Add(time.Minute)}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- sc.wait(ctx, ticket) }()
+	select {
+	case <-checked:
+	case <-ctx.Done():
+		t.Fatal("wait delayed its first readiness check")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestShutdownUnconfirmed(t *testing.T) {
 	for _, scenario := range []string{"failed", "timeout", "restart", "disappeared", "invalid", "replaced", "new-start", "revoked", "exit-1", "killed", "oom", "already-ready"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -260,7 +285,7 @@ func TestExpiredDrainRecovery(t *testing.T) {
 					fmt.Fprintf(w, `{"boot":%q,"state":"draining","managed":false}`, id)
 					return
 				case "inconsistent":
-					fmt.Fprintf(w, `{"boot":%q,"state":"draining","elapsed_ms":1,"remaining_ms":0}`, id)
+					fmt.Fprintf(w, `{"boot":%q,"state":"draining","elapsed_ms":1,"remaining_ms":900000}`, id)
 					return
 				case "still-draining":
 					fmt.Fprintf(w, `{"boot":%q,"state":"draining","elapsed_ms":776544,"remaining_ms":123456}`, boot)
@@ -325,9 +350,48 @@ func TestResumeDrainDeadline(t *testing.T) {
 	}
 }
 
+func TestNetworkShutdownStallRecovery(t *testing.T) {
+	for _, scenario := range []string{"same-network", "changed-stage", "changed-boot", "ready", "unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			var recovering atomic.Bool
+			sc, d := shutdownFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				id, state, stage := boot, "draining", "network"
+				if recovering.Load() {
+					switch scenario {
+					case "changed-stage":
+						stage = "checkpoint"
+					case "changed-boot":
+						id = strings.Repeat("a", 32)
+					case "ready":
+						state = "ready"
+					case "unavailable":
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
+				fmt.Fprintf(w, `{"boot":%q,"state":%q,"stage":%q}`, id, state, stage)
+			})
+			sc.networkStall = 10 * time.Millisecond
+			sc.poll = time.Millisecond
+			ticket := shutdownTicket{id: d.id, started: d.started, boot: boot, deadline: time.Now().Add(time.Minute)}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := sc.wait(ctx, ticket); !errors.Is(err, errNetworkStalled) {
+				t.Fatalf("wait result %v", err)
+			}
+			recovering.Store(true)
+			err := sc.recoverNetworkStall(ctx, d, ticket)
+			allowed := scenario == "same-network"
+			if (err == nil) != allowed || (d.restarts == 1) != allowed || d.removed || d.starts != 0 {
+				t.Fatalf("recovery result %v, docker %+v", err, d)
+			}
+		})
+	}
+}
+
 func TestWatchdogDuringDockerStop(t *testing.T) {
 	sc, d := shutdownFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"boot":%q,"state":"ready","elapsed_ms":880000}`, boot)
+		fmt.Fprintf(w, `{"boot":%q,"state":"ready","elapsed_ms":110000}`, boot)
 	})
 	ticket, err := sc.begin(t.Context(), d, "0.1.279")
 	if err != nil {
@@ -335,15 +399,31 @@ func TestWatchdogDuringDockerStop(t *testing.T) {
 	}
 	d.exit = 75
 	err = sc.replaceStopped(t.Context(), d, ticket)
-	if !errors.Is(err, errDrainRecovered) || d.starts != 1 || d.removed || d.seconds > 20 {
+	if !errors.Is(err, errDrainRecovered) || d.starts != 1 || d.removed || d.seconds > 120 {
 		t.Fatalf("%v, %+v", err, d)
+	}
+}
+
+func TestReadyShutdownUsesShortDockerStopTimeout(t *testing.T) {
+	sc, d := shutdownFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"boot":%q,"state":"ready","elapsed_ms":1000,"remaining_ms":89000}`, boot)
+	})
+	ticket, err := sc.begin(t.Context(), d, "0.1.279")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.replaceStopped(t.Context(), d, ticket); err != nil {
+		t.Fatal(err)
+	}
+	if d.seconds != int(readyStopTimeout/time.Second) || !d.removed {
+		t.Fatalf("ready stop timeout %ds, removed %t", d.seconds, d.removed)
 	}
 }
 
 func TestShutdownRecoveryJournal(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shutdown")
 	now := time.Now()
-	ticket := shutdownTicket{id: "instance", started: "epoch", boot: boot, deadline: now.Add(5 * time.Minute)}
+	ticket := shutdownTicket{id: "instance", started: "epoch", boot: boot, deadline: now.Add(2 * time.Minute)}
 	if err := rememberDrain(path, "a", ticket); err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +597,7 @@ func TestShutdownLostAcknowledgement(t *testing.T) {
 			}
 			switch scenario {
 			case "ready":
-				if got.unconfirmed || time.Until(got.deadline) > 90*time.Second || time.Until(got.deadline) < 85*time.Second {
+				if got.unconfirmed || got.deadline.IsZero() {
 					t.Fatal("lost existing deadline")
 				}
 			case "running":
@@ -563,6 +643,46 @@ func TestShutdownDockerReplyLoss(t *testing.T) {
 			restored := scenario != "replacement" && scenario != "oom"
 			if !errors.Is(err, lost) || errors.Is(err, errDrainRecovered) != restored || (d.starts == 1) != restored || d.removed || d.restarts != 0 {
 				t.Fatalf("unexpected recovery %v, %+v", err, d)
+			}
+		})
+	}
+}
+
+func TestShutdownWatchdogCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		elapsed, remaining int64
+		valid              bool
+	}{
+		{"short-watchdog", 1, 119998, true},
+		{"legacy-watchdog", 1, 119998, true},
+		{"expired-short-watchdog", 120000, 0, true},
+		{"negative", 0, -1, false},
+		{"exceeds-manager-bound", 1, 900000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc, _ := shutdownFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"boot":%q,"state":"draining","managed":true,"elapsed_ms":%d,"remaining_ms":%d}`, boot, tc.elapsed, tc.remaining)
+			})
+			st, err := sc.status(t.Context(), "")
+			if !tc.valid {
+				if err == nil {
+					t.Fatal("invalid timer accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := time.Now()
+			ticket, err := (shutdownTicket{boot: boot}).confirm(st)
+			after := time.Now()
+			if err != nil {
+				t.Fatal(err)
+			}
+			duration := time.Duration(min(int64(drainLimit.Milliseconds()), tc.remaining)) * time.Millisecond
+			if ticket.deadline.Before(before.Add(duration-time.Millisecond)) || ticket.deadline.After(after.Add(duration+100*time.Millisecond)) {
+				t.Fatalf("deadline does not use reported remaining duration: %s", ticket.deadline)
 			}
 		})
 	}

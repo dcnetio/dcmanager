@@ -1,164 +1,68 @@
-# DC
+# DCManager
 
-**DC** (Decentralized Cloud) is a versatile decentralized cloud service known as Depin. It empowers traditional developers to create Web3.0 applications with the same ease as developing conventional internet applications. Simultaneously, it removes the hurdles for traditional internet users, allowing them to navigate Web3.0 applications as effortlessly as they would with conventional ones. This approach enables users to smoothly transition into the Web3.0 realm before diving into its specialized knowledge.  
-The **DC**  network is structured around both core and auxiliary components. The core component is made up of the cloud service node, DCStorage, and the blockchain, DCChain. On the other hand, the auxiliary component encompasses a variety of tools and programs: DCUpgrade, which assists in updating DCStorage; DCManager, a management tool for DC nodes; DappSDK, which is offered to DApp developers; and DC_Debugenv, a local debugging environment for DApps, among others.  
+DCManager runs a DC (Decentralized Cloud) node on one Ubuntu host. The `dc` command controls Docker services and provides diagnostics and file tools. The `dc.service` systemd unit runs `dc upgrade daemon` to monitor storage dependencies and check for DCStorage upgrades.
 
-- **DCChain**: DCChain is a public blockchain developed  based on Substrate, with its core functions concentrated in a pallet called DCNode, which serves as the incentive layer and consensus layer of the DC network. It is responsible for maintaining the consensus data across the entire network, including subscription information for user cloud service spaces, binding relationships between user accounts, associations between users and files/databases/NftAccounts, storage locations of files and databases, basic information of cloud service nodes, and reward information for various participating parties.
-  
-- **DCStorage**: Nodes running DCStorage within the DC network are called cloud service nodes. They operate on Intel SGX Enclaves as Trusted Execution Environments (TEEs), providing web3.0 applications with capabilities similar to traditional cloud services, including file storage, database management and access, inter-user communication routing, user message data caching, and submission of consensus-requiring data to the blockchain. Web3.0 applications built on DC can directly invoke the decentralized capabilities offered by DCStorage via the gRPC protocol, thus achieving high performance and concurrency at scale - application experiences not possible in the original blockchain smart contract model.
-- **DAppSDK**:A complete set of gRPC interfaces and client SDKs are provided, allowing developers to create web3.0 applications as if they were developing web2.0 applications, without the need to understand blockchain technology. Developers can simply refer to the interfaces provided by DC for rapid development of web3.0 applications.
-- **DC_DebugEnv**: Deployed based on Docker, the entire DC test network can be set up locally for development and debugging. Once the DApp development is complete, it only requires switching the blockchain address to the official DC network to go live and launch.
-- **DCManager**: The DC network node deployment and maintenance tools assist users in quickly setting up and operating DC network nodes, and provide monitoring and maintenance functions for the nodes.
-- **DCUpgrade**: The DC network node upgrade tool is mainly responsible for assisting in the transition and transfer of keys sealed by TEE during the DCStorage upgrade process. The program itself also runs in a TEE.
+- **DCChain** records subscriptions, account associations, storage locations and node rewards. Run it as a regular node or a validator.
+- **DCStorage** provides file and database access, message routing and caching for applications using the DAppSDK and gRPC. It submits consensus data to DCChain.
+- **PCCS** caches Intel SGX certification data. **DCUpgrade** helps transfer sealed node keys during TEE upgrades.
+- **Badger Service** optionally keeps the database open across DCStorage replacements. It is disabled by default.
 
-## Preparation work
+## Install on Ubuntu
 
-- Hardware requirements:
-  
-  CPU must support SGX 2.0 and EPC size must be greater than or equal to 64G, also ensure that SGX feature is enabled in the BIOS.  
-  Intel's third-generation (Ice Lake) Xeon Scalable processors, as well as the majority of the fourth-generation (Sapphire Rapids) Xeon Scalable processors,including the Silver, Gold, and Platinum tiers support SGX 2.0 and EPC size is greater than or equal to 64G.
+Use Ubuntu 22.04 amd64 with systemd, sudo access and network access to package and image registries. Migrate Snap Docker before installation. For the project's SGX production setup, enable SGX 2.0 in the BIOS, provision at least 64 GB of EPC and disable Secure Boot. Subscribe to [Intel Provisioning Certification](https://api.portal.trustedservices.intel.com/provisioning-certification) for a PCCS API key.
 
-- Operating system requirements:
+Check host ports before startup. DCChain uses 60666 and 9944, DCStorage uses 6667, 4006, 4016 and 4026, DCUpgrade uses 6666 and PCCS uses 8081. Restrict access to management and RPC endpoints.
 
-  Ubuntu 22.04
-  
-- Other configurations
-
-  - **Secure Boot** in BIOS needs to be turned off
-  - If need to run DCStorage,you should register with [Intel](https://api.portal.trustedservices.intel.com/provisioning-certification)(Click on 'Subscribe' in the page) to get a PCCS API key.This key will be used to config to **DC** service.
-
-## Install dependencies
-
-### Install **DC** service
-
-```shell
-sudo ./install.sh # Use 'sudo ./install.sh --registry cn' to accelerate installation in china 
-. /etc/bash_completion # to enable command completion
-```
-
-The installer requires Ubuntu amd64. It uses its own APT source list at
-`/opt/dcnetio/etc/install-apt.list`; existing system and third-party repositories
-are not rewritten or queried by the installer. `--registry cn` selects the Aliyun
-Ubuntu and Docker mirrors for installation. No full-system upgrade is performed.
-A failing unrelated NodeSource repository therefore does not block installation,
-but still needs separate repair for normal system-wide APT operations.
-
-Rerunning the installer keeps existing configuration and pulls its exact image
-references without changing their versions or registry. On a fresh install,
-`--registry` also selects the DC image registry. To explicitly replace existing
-configuration with the bundled defaults, run:
+From the extracted package directory, run one installer command.
 
 ```bash
-sudo ./install.sh --registry cn --overwrite-config
+sudo ./install.sh
 ```
 
-Existing configuration is backed up under `/opt/dcnetio/config-backup.*` before
-replacement. The command is linked at `/usr/local/bin/dc`, leaving the system
-`/usr/bin/dc` untouched. Existing local regular files are backed up before linking. Package,
-image-pull and service-start failures stop installation with a nonzero status.
-Docker installed through Snap must be migrated manually before installation.
+For domestic mirrors in China, use `sudo ./install.sh --registry cn` instead. The installer uses its own APT source list, installs dependencies, pulls images and sets up `/usr/local/bin/dc`. Sign out and back in to refresh your `docker` and `dcnetio` group memberships. Use `type -a dc` if the shell resolves the system calculator at `/usr/bin/dc`.
 
-Set `teeReportServerImage: ""` in `manage_config.yaml` to skip pulling the
-report image and managing the report container during storage startup and
-automatic upgrades. An existing report container keeps its current state.
-If the field is omitted, DCManager retains the legacy default
-`ghcr.io/dcnetio/dcteereportserver:0.1.2`. A nonempty value selects the exact
-image for hosts without SGX2. On those hosts, DCStorage with `teeFlag: true`
-still needs a reachable report agent (default `127.0.0.1:8886`).
-Badger Service retains its explicit
-configured pin and is never upgraded implicitly.
+## First startup
 
-Reinstallation stops the maintenance daemon, serializes configuration replacement
-with storage lifecycle operations, snapshots configuration, and restarts the new
-manager after preparation succeeds. If installation fails after the daemon stops,
-it stays stopped: fix the error and rerun before resuming automatic maintenance.
-Stored data permissions are not recursively changed.
+**Only initialize a fresh node.** Confirming a second `dc config` removes the chain container and deletes local chain data under `/opt/dcnetio/chaindata`. Use `dc start chain` or `dc start all` to resume an existing node.
 
-Uninstallation stops the daemon and managed containers, then removes the CLI and
-systemd unit. Configuration, node data, Docker volumes and images are retained for
-recovery or reinstallation. Permanent data deletion is a separate manual operation.
+1. Run `sudo /usr/local/bin/dc config` to write the protected configuration. Choose `n` for a regular node or `y` for a validator. Enter the PCCS API key when prompted.
+2. The CLI starts DCChain and follows its logs. Press Ctrl+C to leave the log view. Run `sudo systemctl restart dc.service` to load the configuration.
+3. Check `dc status chain` and `dc log chain 50`. For a chain-only node, stop here.
+4. Once the chain has synced, run `dc start storage`. The manager prepares PCCS and any enabled dependencies. Press Ctrl+C to leave the logs.
+5. Run `dc status`, `dc uniqueid` and `dc peerinfo`. Confirm that the daemon, chain, storage and PCCS are running and that the local storage node returns a version and Peer ID. A disabled Badger Service shows as stopped.
 
-### Config service
+## Daily operations
 
-- Config service
-  
-    ```shell
-    dc config
-    ```
+| Task | Command and behavior |
+| --- | --- |
+| Show CLI help, version and EPC size | `dc help` |
+| Start a service | `dc start storage`, `dc start chain`, `dc start pccs` or `dc start badger`. Use `dc start all` for chain followed by storage and its dependencies |
+| Stop storage for maintenance | `dc stop storage` also stops the upgrade helper. A separate Badger Service keeps running |
+| Stop the database | `dc stop badger` stops storage before Badger Service, then stops the upgrade helper |
+| Stop other services | `dc stop chain` or `dc stop pccs`. `dc stop all` stops storage, Badger, the upgrade helper, chain and PCCS. The manager and report agent are separate |
+| Check status | `dc status` defaults to `all`. Select `storage`, `chain`, `badger` or `pccs` for one service |
+| Follow container logs | `dc log storage 100`. Also accepts `chain`, `badger`, `upgrade` and `pccs`. The default is 100 lines. Use 0 for logs since the current container start |
+| Inspect the local node | `dc uniqueid` for versions and enclave IDs, `dc peerinfo` for identity, `dc memusage` for storage memory usage |
+| Request block garbage collection | `dc blockgc` sends the request. Check storage logs for progress |
+| Generate new validator session keys | `dc rotate-keys` changes keys on a running validator chain node |
+| Read or update the PCCS key | `dc pccs_api_key` prints the key in plain text. `sudo /usr/local/bin/dc pccs_api_key "<key>"` updates the configuration. An existing PCCS container may retain its old environment |
+| Retrieve content | `dc get "<CID>" --name ./download.bin --timeout 600` looks up storage peers on chain and downloads the file. Choose a new path to avoid overwriting an existing file |
+| Verify local files | `dc checksum ./download.bin` prints SHA-256. Compare it with the expected digest |
 
-  First select the boot mode according to the prompt, there are mainly two modes: validator mode and normal node mode; Next, configure the PCCS API key subscribed from the [Intel website](https://api.portal.trustedservices.intel.com/provisioning-certification)  according to the prompts (if not configured separately).
+`dc get` defaults to the CID as the output name and a 600-second download timeout. Set `--timeout 0` for unlimited download time. Pass `--secret` only when a Base32 decryption key is required. Protect secrets from shell history, process listings and shared terminal output.
 
-- Check PCCS API key
-  
-  ```shell
-  dc pccs_api_key
-  ```
+## Configuration and maintenance
 
-- Config PCCS API key separately
+- Edit `/opt/dcnetio/etc/manage_config.yaml` for images, chain settings and manager options. After changes, run `sudo systemctl restart dc.service`. Review `/opt/dcnetio/etc/dcstorage_config.yaml` for storage paths, networking and TEE settings.
+- On hosts without SGX2, storage with `teeFlag: true` still needs a reachable report agent, normally at `127.0.0.1:8886`. Omitting `teeReportServerImage` selects `ghcr.io/dcnetio/dcteereportserver:0.1.2`. An explicit empty string skips management of the report image and container.
+- Use `dc stop storage` to record a planned shutdown. While storage is requested, the daemon checks at startup and evaluates the upgrade schedule every five minutes. TEE nodes may defer checks. `nodeImage` selects the startup image. A higher `newVersion` needs an enclave ID verified on chain to override the recommendation.
+- Follow `sudo tail -F /opt/dcnetio/log` for upgrade decisions. After a confirmed managed shutdown, the manager may force replacement of the original container at the two-minute deadline. Pending writes can be interrupted. Verify the actual version with `dc uniqueid`.
+- For a first Badger migration, stop storage, snapshot and test the datastore, and configure both YAML files with matching enable flags and modes. Pull a validated, pinned image before starting. Never let two processes open `/opt/dcnetio/disks/ipfslite`. Follow the [migration guide](https://github.com/dcnetio/dcmanager#manage-badger-service). If `/run/dcnetio` is missing, run `sudo bash scripts/repair-badger-dir.sh` from the package directory.
 
-  ```shell
-  dc pccs_api_key <pccs_api_key>
-  ```
+## Update or uninstall DCManager
 
-  pccs_api_key is the key you get from Intel
+Rerun the new installer to preserve the current configuration and pull its exact image references. Use `--overwrite-config` only to restore bundled defaults. The installer takes a snapshot under `/opt/dcnetio/config-backup.*`. If installation fails after stopping the daemon, fix the error and rerun the installer.
 
-### Run service
+To uninstall, run `sudo /opt/dcnetio/bin/uninstall.sh` in a maintenance window. The uninstaller stops and removes managed containers, the CLI and the systemd unit. It keeps configuration, node data, Docker volumes and images.
 
-- Please make sure the following ports are not occupied before starting：
-  - 60666 9944   (for DCChain)
-  - 6667 4006 (for DCStorage)
-  - 6666  (for DCUpgrade)
-  - 8081  (for PCCS)
-
-- View command help information
-  
-  ```shell
-  dc help
-  ```
-
-- Start Service
-
-  ```shell
-   dc start  {storage|chain|all} 
-  ```
-
-- Check service status
-
-  ```shell
-  dc status
-  ```
-
-- View service log
-
-  ```shell
-  dc log  {storage|chain|upgrade|pccs} [num] 
-  ```
-
-- View service version information, and the current node's EnclaveID for DCStorage
-
-  ```shell
-  dc uniqueid
-  ```
-
-- View the node information of the current network
-
-  ```shell
-  dc peerinfo
-  ```
-
-- Stop service
-
-  ```shell
-  dc stop {storage|chain|all}
-  ```
-
-### Uninstall service
-  
-  ```shell
-  cd /opt/dcnetio/bin
-  sudo ./uninstall.sh
-  ```
-
-## License
-
-[MIT](LICENSE)
+[Project documentation](https://github.com/dcnetio/dcmanager) · [MIT license](LICENSE)

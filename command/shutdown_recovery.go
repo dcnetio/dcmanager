@@ -29,6 +29,7 @@ type shutdownRecord struct {
 	ID          string
 	Started     string
 	Boot        string
+	Image       string
 	Deadline    time.Time
 	RetryAfter  time.Time
 	Unconfirmed bool `json:",omitempty"`
@@ -46,7 +47,7 @@ func rememberDrain(path, revision string, t shutdownTicket) error {
 	if t.legacy {
 		return nil
 	}
-	return (shutdownRecord{Revision: revision, ID: t.id, Started: t.started, Boot: t.boot, Deadline: t.deadline, Unconfirmed: t.unconfirmed}).save(path)
+	return (shutdownRecord{Revision: revision, ID: t.id, Started: t.started, Boot: t.boot, Image: t.image, Deadline: t.deadline, Unconfirmed: t.unconfirmed}).save(path)
 }
 
 func rememberRecovery(path, revision string, now time.Time) error {
@@ -79,12 +80,12 @@ func loadDrain(path, revision string, now time.Time) (shutdownTicket, time.Time,
 		return t, time.Time{}, errors.New("invalid shutdown record, skipping automatic upgrade")
 	}
 	if r.Unconfirmed {
-		return shutdownTicket{id: r.ID, started: r.Started, boot: r.Boot, unconfirmed: true}, time.Time{}, nil
+		return shutdownTicket{id: r.ID, started: r.Started, boot: r.Boot, image: r.Image, unconfirmed: true}, time.Time{}, nil
 	}
 	// Re-anchor timers to this process's monotonic clock. A clock rollback
 	// must not turn a 15-minute drain into a multi-day wait.
 	deadline := now.Add(min(r.Deadline.Sub(now), drainLimit))
-	return shutdownTicket{id: r.ID, started: r.Started, boot: r.Boot, deadline: deadline}, time.Time{}, nil
+	return shutdownTicket{id: r.ID, started: r.Started, boot: r.Boot, image: r.Image, deadline: deadline}, time.Time{}, nil
 }
 
 // Recover the old service first if a previous manager went away mid-upgrade.
@@ -212,8 +213,19 @@ func resumeStorageShutdown(revision string, t shutdownTicket) error {
 		}
 		err = s.wait(context.Background(), t)
 		if errors.Is(err, errDrainExpired) {
-			time.Sleep(time.Until(t.deadline.Add(restartGrace)))
-		} else if err != nil {
+			// After manager restart the persisted deadline may already have
+			// elapsed. If the same managed process is still in network teardown,
+			// storage sync has completed and the ordinary 15-minute recovery
+			// delay must not make it wait again.
+			probe, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			confirmed, probeErr := s.networkStageConfirmed(probe, t)
+			cancel()
+			if probeErr == nil && confirmed {
+				err = errNetworkStalled
+			} else {
+				time.Sleep(time.Until(t.deadline.Add(restartGrace)))
+			}
+		} else if err != nil && !errors.Is(err, errNetworkStalled) {
 			// Never reinterpret an invalid status transition as permission to restart.
 			return err
 		}
@@ -221,6 +233,12 @@ func resumeStorageShutdown(revision string, t shutdownTicket) error {
 	return upgradeTransition(revision, func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
 		defer cancel()
+		if errors.Is(err, errNetworkStalled) {
+			if err := s.recoverNetworkStall(ctx, docker, t); err != nil {
+				return err
+			}
+			return errors.Join(errDrainRecovered, rememberRecovery(shutdownRecordPath, revision, time.Now()))
+		}
 		if err := s.resume(ctx, docker, t); err != nil {
 			return err
 		}

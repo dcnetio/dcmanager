@@ -21,16 +21,27 @@ import (
 )
 
 const (
-	drainLimit = 15 * time.Minute
+	// Bound the whole managed storage drain. If dcstorage has not reported
+	// ready by this deadline, the upgrade path force-replaces the confirmed
+	// original container so a stuck shutdown cannot block updates indefinitely.
+	drainLimit       = 2 * time.Minute
+	legacyDrainLimit = 15 * time.Minute
+	// Once shutdown reaches network, writes have drained and storage has been
+	// synced. A stuck network teardown can therefore be recovered promptly.
+	networkStallLimit = 2 * time.Minute
+	// A ready process has already closed its stores, so Docker only needs a
+	// short window to reap the process itself.
+	readyStopTimeout = 5 * time.Second
 	// Let unless-stopped handle a process that just exited on its own.
 	restartGrace    = 5 * time.Second
 	recoveryTimeout = 45 * time.Second
 )
 
 var (
-	errDrainExpired      = errors.New("dcstorage upgrade shutdown exceeded 15 minutes")
+	errDrainExpired      = errors.New("dcstorage upgrade shutdown exceeded 2 minutes")
 	errDrainRecovered    = errors.New("original dcstorage container restarted after interrupted upgrade")
 	errStatusUnavailable = errors.New("shutdown endpoint unavailable")
+	errNetworkStalled    = errors.New("dcstorage network shutdown stalled")
 )
 
 type storageDocker interface {
@@ -49,10 +60,11 @@ type shutdownStatus struct {
 	Managed     *bool  `json:"managed"`
 }
 type shutdownClient struct {
-	server, dir string
-	poll        time.Duration
-	http        *http.Client
-	beforePost  func(shutdownTicket) error
+	server, dir  string
+	poll         time.Duration
+	http         *http.Client
+	beforePost   func(shutdownTicket) error
+	networkStall time.Duration
 }
 
 var errLegacyShutdown = errors.New("shutdown endpoint not registered")
@@ -108,9 +120,11 @@ func (s shutdownClient) status(ctx context.Context, token string) (shutdownStatu
 		return st, errors.New("invalid shutdown elapsed time")
 	}
 	if st.RemainingMS != nil {
-		// The node rounds both durations down to milliseconds.
+		// A storage release may use a shorter watchdog than the manager max.
+		// Accept a nonnegative remaining time within that bound, then use the
+		// reported deadline when supervising this drain.
 		left := max(int64(0), drainLimit.Milliseconds()-st.ElapsedMS)
-		if *st.RemainingMS < 0 || *st.RemainingMS > left || left-*st.RemainingMS > 1 {
+		if *st.RemainingMS < 0 || *st.RemainingMS > left {
 			return st, errors.New("inconsistent shutdown timer")
 		}
 	}
@@ -138,6 +152,7 @@ func (s shutdownClient) prepare(ctx context.Context, boot string) (shutdownStatu
 
 type shutdownTicket struct {
 	id, started, boot string
+	image             string
 	legacy            bool
 	unconfirmed       bool
 	deadline          time.Time
@@ -159,6 +174,9 @@ func (s shutdownClient) begin(ctx context.Context, docker storageDocker, current
 		return ticket, errors.New("dcstorage not running before upgrade")
 	}
 	ticket.id, ticket.started = before.ID, before.State.StartedAt
+	if before.Config != nil {
+		ticket.image = before.Config.Image
+	}
 	first, err := s.status(ctx, "")
 	if errors.Is(err, errLegacyShutdown) {
 		// A transport error, an unknown release or a different instance cannot
@@ -221,7 +239,11 @@ func (ticket shutdownTicket) confirm(first shutdownStatus) (shutdownTicket, erro
 		return ticket, errors.New("negative shutdown duration")
 	}
 	ticket.unconfirmed = false
-	ticket.deadline = time.Now().Add(drainLimit - time.Duration(min(first.ElapsedMS, drainLimit.Milliseconds()))*time.Millisecond)
+	// The manager owns the two-minute upgrade deadline. The node may advertise
+	// a shorter local watchdog, but that must not shorten the total upgrade
+	// window or trigger an early rollback to the old image.
+	remaining := drainLimit - time.Duration(min(first.ElapsedMS, drainLimit.Milliseconds()))*time.Millisecond
+	ticket.deadline = time.Now().Add(remaining)
 	return ticket, nil
 }
 
@@ -235,13 +257,19 @@ func (s shutdownClient) wait(ctx context.Context, ticket shutdownTicket) error {
 	timer := time.NewTicker(s.poll)
 	defer timer.Stop()
 	lastStage := ""
+	var networkSince time.Time
 	failed, warned := false, false
 	var nextWarning time.Time
+	firstPoll := true
 	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("dcstorage shutdown unconfirmed: %w", context.Cause(ctx))
-		case <-timer.C:
+		if firstPoll {
+			firstPoll = false
+		} else {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("dcstorage shutdown unconfirmed: %w", context.Cause(ctx))
+			case <-timer.C:
+			}
 		}
 		if !warned && time.Until(ticket.deadline) <= 3*time.Minute {
 			warned = true
@@ -264,6 +292,11 @@ func (s shutdownClient) wait(ctx context.Context, ticket shutdownTicket) error {
 		if st.Stage != lastStage {
 			lastStage = st.Stage
 			log.Infof("dcstorage shutdown stage %q", st.Stage)
+			if st.State == "draining" && st.Stage == "network" {
+				networkSince = time.Now()
+			} else {
+				networkSince = time.Time{}
+			}
 		}
 		switch st.State {
 		case "ready":
@@ -272,7 +305,22 @@ func (s shutdownClient) wait(ctx context.Context, ticket shutdownTicket) error {
 			}
 			return nil
 		case "draining":
+			if st.Stage == "network" {
+				if networkSince.IsZero() {
+					networkSince = time.Now()
+				}
+				limit := s.networkStall
+				if limit <= 0 {
+					limit = networkStallLimit
+				}
+				if time.Since(networkSince) >= limit {
+					return fmt.Errorf("%w for %s", errNetworkStalled, time.Since(networkSince).Round(time.Second))
+				}
+			} else {
+				networkSince = time.Time{}
+			}
 		case "failed":
+			networkSince = time.Time{}
 			if !failed {
 				log.Warnf("dcstorage shutdown failed at %q, awaiting restart deadline", st.Stage)
 			}
@@ -326,10 +374,50 @@ func (s shutdownClient) recoverExpired(ctx context.Context, docker storageDocker
 	return restartOriginal(ctx, docker, t, container.StopOptions{Timeout: &zero})
 }
 
+// Recover only when the live process still reports the same confirmed drain
+// in the network stage. This stage follows the write drain and datastore sync.
+func (s shutdownClient) networkStageConfirmed(ctx context.Context, t shutdownTicket) (bool, error) {
+	if t.unconfirmed || t.legacy || t.boot == "" || t.id == "" || t.started == "" {
+		return false, errors.New("unconfirmed shutdown cannot recover a network stall")
+	}
+	st, err := s.status(ctx, "")
+	if err != nil {
+		return false, fmt.Errorf("recheck stalled dcstorage shutdown: %w", err)
+	}
+	if st.Boot != t.boot || st.State != "draining" || st.Stage != "network" {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s shutdownClient) recoverNetworkStall(ctx context.Context, docker storageDocker, t shutdownTicket) error {
+	confirmed, err := s.networkStageConfirmed(ctx, t)
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return errors.New("dcstorage shutdown changed during network recovery")
+	}
+	current, err := docker.ContainerInspect(ctx, nodeContainerName)
+	if err != nil {
+		return err
+	}
+	if t.restarted(current) {
+		return nil
+	}
+	if !t.sameInstance(current) || !current.State.Running || current.State.Restarting || current.State.Paused || current.State.Dead {
+		return errors.New("dcstorage instance changed during network recovery")
+	}
+	log.Warnf("dcstorage shutdown stalled in network after storage sync, restarting original container %s", t.id)
+	zero := 0
+	return restartOriginal(ctx, docker, t, container.StopOptions{Timeout: &zero})
+}
+
 func (s shutdownClient) replaceStopped(ctx context.Context, docker storageDocker, ticket shutdownTicket) error {
 	if ticket.unconfirmed {
 		return errors.New("unconfirmed shutdown cannot replace container")
 	}
+	ready := false
 	if !ticket.legacy {
 		st, err := s.status(ctx, "")
 		if err != nil {
@@ -338,6 +426,7 @@ func (s shutdownClient) replaceStopped(ctx context.Context, docker storageDocker
 		if st.State != "ready" || st.Boot != ticket.boot {
 			return errors.New("dcstorage readiness changed before stop")
 		}
+		ready = true
 	}
 	current, err := docker.ContainerInspect(ctx, nodeContainerName)
 	if err != nil {
@@ -349,6 +438,9 @@ func (s shutdownClient) replaceStopped(ctx context.Context, docker storageDocker
 	// A legacy stop gets the whole budget. A ready process only gets
 	// what is left, even if SIGTERM never reaches its entrypoint.
 	budget := drainLimit
+	if ticket.legacy {
+		budget = legacyDrainLimit
+	}
 	if !ticket.legacy {
 		budget = time.Until(ticket.deadline)
 		if budget <= 0 {
@@ -356,6 +448,9 @@ func (s shutdownClient) replaceStopped(ctx context.Context, docker storageDocker
 		}
 	}
 	seconds := int((budget + time.Second - 1) / time.Second)
+	if ready && seconds > int(readyStopTimeout/time.Second) {
+		seconds = int(readyStopTimeout / time.Second)
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, budget+recoveryTimeout)
 	defer cancel()
 	started := time.Now()
@@ -381,6 +476,42 @@ func (s shutdownClient) replaceStopped(ctx context.Context, docker storageDocker
 	}
 	if err := docker.ContainerRemove(ctx, ticket.id, types.ContainerRemoveOptions{}); err != nil {
 		return ticket.restoreStopped(ctx, docker, code, err)
+	}
+	return nil
+}
+
+// Once the confirmed drain deadline expires, replace only the same Docker
+// container that was inspected before the authenticated shutdown request.
+// Matching its configured image also allows recovery when Docker's restart
+// policy restarted that same old container during the drain.
+func (s shutdownClient) forceReplaceExpired(ctx context.Context, docker storageDocker, ticket shutdownTicket) error {
+	if ticket.unconfirmed || ticket.legacy || ticket.boot == "" || ticket.id == "" || ticket.image == "" || time.Now().Before(ticket.deadline) {
+		return errors.New("no expired confirmed storage upgrade")
+	}
+	info, err := docker.ContainerInspect(ctx, nodeContainerName)
+	if err != nil {
+		return err
+	}
+	if info.ContainerJSONBase == nil || info.ID != ticket.id || info.State == nil || info.Config == nil || info.Config.Image != ticket.image || info.State.Paused || info.State.Dead || info.State.Restarting {
+		return errors.New("dcstorage container changed before forced upgrade")
+	}
+	if info.State.Running {
+		zero := 0
+		stopErr := docker.ContainerStop(ctx, ticket.id, container.StopOptions{Timeout: &zero})
+		info, err = docker.ContainerInspect(ctx, nodeContainerName)
+		if err != nil {
+			return errors.Join(stopErr, err)
+		}
+		if info.ContainerJSONBase == nil || info.ID != ticket.id || info.State == nil || info.State.Running || info.State.Status != "exited" || info.State.OOMKilled {
+			return errors.Join(stopErr, errors.New("forced dcstorage stop was not confirmed"))
+		}
+	}
+	if info.State.Status != "exited" || info.State.OOMKilled {
+		return errors.New("dcstorage is not safely removable after forced stop")
+	}
+	log.Warnf("dcstorage drain exceeded %s, force-replacing confirmed old container %s", drainLimit, ticket.id)
+	if err := docker.ContainerRemove(ctx, ticket.id, types.ContainerRemoveOptions{}); err != nil {
+		return err
 	}
 	return nil
 }
@@ -412,7 +543,7 @@ func (t shutdownTicket) restoreStopped(ctx context.Context, docker storageDocker
 func localShutdownClient() shutdownClient {
 	httpClient := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-	return shutdownClient{server: fmt.Sprintf("http://%s:%d", serverhost, dcStorageListenPort), dir: filepath.Dir(dcstorageConfigPath), poll: 2 * time.Second, http: httpClient}
+	return shutdownClient{server: fmt.Sprintf("http://%s:%d", serverhost, dcStorageListenPort), dir: filepath.Dir(dcstorageConfigPath), poll: 250 * time.Millisecond, http: httpClient}
 }
 
 // The lifecycle lock protects both transitions. Release it while waiting
@@ -477,13 +608,32 @@ func (s shutdownClient) stopForStorageUpgrade(version, revision string, update *
 		})
 	}
 	if !ticket.legacy && errors.Is(err, errDrainExpired) && !errors.Is(err, errDrainRecovered) {
+		forceErr := upgradeTransition(revision, func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
+			defer cancel()
+			if e := s.forceReplaceExpired(ctx, docker, ticket); e != nil {
+				return e
+			}
+			return update.activate(update.publishRunningConfig, startPreparedStorageLocked)
+		})
+		return errors.Join(err, forceErr)
+	}
+	if !ticket.legacy && errors.Is(err, errNetworkStalled) && !errors.Is(err, errDrainRecovered) {
 		// No target-image dependency for recovering the original instance.
-		time.Sleep(time.Until(ticket.deadline.Add(restartGrace)))
+		if errors.Is(err, errDrainExpired) {
+			time.Sleep(time.Until(ticket.deadline.Add(restartGrace)))
+		}
 		recoveryErr := upgradeTransition(revision, func() error {
 			recoveryCtx, stop := context.WithTimeout(context.Background(), recoveryTimeout)
 			defer stop()
-			if err := s.recoverExpired(recoveryCtx, docker, ticket); err != nil {
-				return err
+			var recoverErr error
+			if errors.Is(err, errNetworkStalled) {
+				recoverErr = s.recoverNetworkStall(recoveryCtx, docker, ticket)
+			} else {
+				recoverErr = s.recoverExpired(recoveryCtx, docker, ticket)
+			}
+			if recoverErr != nil {
+				return recoverErr
 			}
 			return errors.Join(errDrainRecovered, rememberRecovery(shutdownRecordPath, revision, time.Now()))
 		})
