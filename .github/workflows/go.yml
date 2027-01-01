@@ -12,11 +12,13 @@ jobs:
 
   build:
     runs-on: ubuntu-22.04
+    env:
+      GOTOOLCHAIN: local
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v6
 
     - name: Set up Go
-      uses: actions/setup-go@v3
+      uses: actions/setup-go@v6
       with:
         go-version-file: go.mod
 
@@ -24,10 +26,14 @@ jobs:
       run: |
         bash install/scripts/tests/safety_test.sh
         bash install/scripts/tests/install_test.sh
-        go test ./command ./config ./util ./dc
+        test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)"
+        go mod tidy -diff
+        go mod verify
+        go test -mod=readonly ./...
+        go vet -mod=readonly ./...
 
     - name: Build
-      run: go build -v ./...
+      run: go build -mod=readonly -v ./...
     
 
 

@@ -251,14 +251,17 @@ sudo /opt/dcnetio/bin/uninstall.sh
 
 ## 从源码构建
 
-使用 [go.mod](go.mod) 指定的 Go 版本或兼容版本。在仓库根目录执行发布检查，并将 Linux AMD64 可执行文件输出到 `dist`。
+CI 和发布流程使用 [go.mod](go.mod) 声明的 Go 补丁版本。运行 `go env GOVERSION` 可核对本机实际使用的版本。在仓库根目录执行发布检查，并将 Linux AMD64 可执行文件输出到 `dist`。
 
 ```bash
 bash install/scripts/tests/safety_test.sh
 bash install/scripts/tests/install_test.sh
-go test ./command ./config ./util ./dc
+go mod tidy -diff
+go mod verify
+go test -mod=readonly ./...
+go vet -mod=readonly ./...
 mkdir -p dist
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/dc ./dc/main.go
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -ldflags="-s -w" -o dist/dc ./dc
 ```
 
 `dist/dc` 是单个可执行文件。完整安装包还包含安装脚本、配置模板和 systemd 单元，打包流程见 [release.yml](.github/workflows/release.yml)。安装脚本测试使用临时目录和模拟命令，详见[测试说明](install/scripts/tests/README.md)。
