@@ -61,6 +61,8 @@ dc_apt_sources="$installetcdir/install-apt.list"
 prepare_install_sources "$region" "$VERSION_CODENAME" amd64 "$dc_apt_sources"
 install_base_depenencies "$region"
 install -d -m 775 "$installbindir" "$datadir" "$disksdir"
+# Reject conflicting local rules before interrupting an existing manager.
+bash "$localscriptdir/repair-badger-dir.sh"
 # Existing managers must not reconcile containers while configuration is replaced.
 if systemctl is-active --quiet dc.service; then
     systemctl stop dc.service
@@ -115,9 +117,6 @@ sudo chmod +x /etc/bash_completion.d/dc
 #set systemd service
 sudo cp $installetcdir/dc.service /etc/systemd/system/dc.service
 sudo chmod +x /etc/systemd/system/dc.service
-install -d -m 755 /etc/tmpfiles.d
-printf '%s\n' 'd /run/dcnetio 2710 root dcnetio -' > /etc/tmpfiles.d/dcnetio-badger.conf
-systemd-tmpfiles --create /etc/tmpfiles.d/dcnetio-badger.conf
 sudo systemctl daemon-reload
 sudo systemctl enable dc.service
 

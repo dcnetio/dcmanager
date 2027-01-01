@@ -34,10 +34,6 @@ sed() {
     fi
 }
 flock() { :; }
-systemd-tmpfiles() {
-    [[ "$1" == --create && "$2" == "$test_root/etc/tmpfiles.d/dcnetio-badger.conf" ]] &&
-        grep -Fxq 'd /run/dcnetio 2710 root dcnetio -' "$2"
-}
 systemctl() {
     printf 'systemctl %s\n' "$*" >> "$test_calls"
     if [[ "$1" == is-active && "$*" != *dc.service ]]; then return 0; fi
@@ -51,6 +47,20 @@ pull_existing_images() { echo preserve >> "$test_calls"; [[ "${fail_pull:-false}
 install_docker_images() { echo international >> "$test_calls"; }
 install_docker_images_cn() { echo domestic >> "$test_calls"; }
 MOCKS
+# Run the standalone maintenance script only against redirected fixture paths.
+repair="$test_dir/package/scripts/repair-badger-dir.sh"
+sed -e "s|/run/dcnetio|$test_root/run/dcnetio|g" \
+    -e "s|/etc/tmpfiles.d|$test_root/fixture/tmpfiles.d|g" \
+    "$scripts_dir/repair-badger-dir.sh" > "$repair"
+cat > "$repair.fixture" <<'FIXTURE'
+    id() { echo 0; }
+    getent() { return 0; }
+    install() { mkdir -p "${!#}"; }
+    stat() { [[ -d "$3" ]] && echo '2710 root:dcnetio'; }
+    systemd-tmpfiles() { grep -Fxq "d $test_root/run/dcnetio 2710 root dcnetio -" "$2"; }
+FIXTURE
+cat "$repair" >> "$repair.fixture"
+mv "$repair.fixture" "$repair"
 : > "$test_calls"
 bash "$test_dir/package/install.sh" --registry cn > "$test_dir/output"
 grep -Fxq domestic "$test_calls"
@@ -83,3 +93,54 @@ bash "$test_dir/package/install.sh" > "$test_dir/output" 2> "$test_dir/error"
 [[ $(cat "$test_root/usr/bin/dc") == unrelated ]]
 [[ -L "$test_root/usr/local/bin/dc" ]]
 printf '%s\n' 'Installer entry checks passed (redirected fixture and mock commands only).'
+
+# Check both boot paths, including upgrades that preserve the existing YAML.
+unit="$test_root/etc/systemd/system/dc.service"
+grep -Fxq 'User=dcnetio' "$unit"
+grep -F 'ExecStartPre=-+' "$unit" | grep -F 'd /run/dcnetio 2710 root dcnetio -' | grep -Fq 'systemd-tmpfiles --create -'
+
+(
+    dir="$test_root/run/dcnetio"
+    rule="$test_root/fixture/tmpfiles.d/dcnetio-badger.conf"
+    bash "$repair" --check
+    rmdir "$dir"
+    rm "$rule"
+    bash "$repair" --check && exit 1
+    [[ ! -e "$dir" && ! -e "$rule" ]]
+    bash "$repair"
+    bash "$repair" --check
+    rmdir "$dir"
+    bash "$repair" --check && exit 1
+    bash "$repair"
+    bash "$repair" --check
+    rmdir "$dir"
+    echo custom > "$rule"
+    : > "$test_calls"
+    bash "$test_dir/package/install.sh" > "$test_dir/output" 2> "$test_dir/error" && exit 1
+    if grep -Fq 'systemctl stop dc.service' "$test_calls"; then exit 1; fi
+    bash "$repair" --check && exit 1
+    bash "$repair" && exit 1
+    [[ $(cat "$rule") == custom ]]
+    [[ ! -e "$dir" ]]
+    rm "$rule"
+    ln -s "$test_root" "$dir"
+    bash "$repair" && exit 1
+    [[ -L "$dir" ]]
+)
+echo 'Badger directory checks passed.'
+
+# Ubuntu CI exercises real tmpfiles parsing and setgid inheritance without
+# touching /run or changing any host accounts.
+if [[ $(uname -s) == Linux && -x /usr/bin/systemd-tmpfiles ]]; then
+    socket_dir="$test_dir/socket-dir"
+    printf 'd %s 2710 %s %s -\n' "$socket_dir" "$(id -u)" "$(id -g)" |
+        /usr/bin/systemd-tmpfiles --create -
+    [[ $(stat -c '%a %u:%g' "$socket_dir") == "2710 $(id -u):$(id -g)" ]]
+    python3 - "$socket_dir" <<'SOCKET'
+import os, socket, sys
+path = os.path.join(sys.argv[1], 'badger-service.sock')
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(path)
+    assert os.stat(path).st_gid == os.stat(sys.argv[1]).st_gid
+SOCKET
+fi

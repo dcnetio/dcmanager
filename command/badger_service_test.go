@@ -307,7 +307,7 @@ func TestReconcileBadgerServiceConfirmedStates(t *testing.T) {
 	}{
 		{"absent service recovers", func() (string, error) { return "", errBadgerServiceUnavailable }, func() (string, error) { return "generation", nil }, func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, []string{"stop", "start"}},
 		{"missing marker recovers", func() (string, error) { return "generation", nil }, func() (string, error) { return "", notExist }, func() (bool, error) { return true, nil }, func() (bool, error) { return true, nil }, []string{"stop", "start"}},
-		{"stopped service recovers", func() (string, error) { return "generation", nil }, func() (string, error) { return "generation", nil }, func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, []string{"stop", "start"}},
+		{"stopped service recovers", func() (string, error) { return "", errBadgerServiceUnavailable }, func() (string, error) { return "generation", nil }, func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, []string{"stop", "start"}},
 		{"generation mismatch recovers", func() (string, error) { return "new", nil }, func() (string, error) { return "old", nil }, func() (bool, error) { return true, nil }, func() (bool, error) { return true, nil }, []string{"stop", "start"}},
 		{"equal healthy instance does nothing", func() (string, error) { return "generation", nil }, func() (string, error) { return "generation", nil }, func() (bool, error) { return true, nil }, func() (bool, error) { return true, nil }, nil},
 	}
@@ -404,6 +404,13 @@ func TestCheckUnixSocketListening(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	link := socketPath + "-link"
+	if err := os.Symlink(socketPath, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkUnixSocketListening(link, time.Second); err == nil {
+		t.Fatal("accepted socket symlink")
+	}
 	if err := checkUnixSocketListening(socketPath, time.Second); err != nil {
 		t.Fatalf("listening Unix socket must be healthy: %v", err)
 	}
@@ -547,5 +554,66 @@ func TestBadgerServiceHostNetworkAndTEEDevices(t *testing.T) {
 				t.Fatalf("unexpected service mounts: %+v", host.Mounts)
 			}
 		})
+	}
+}
+
+func TestEnsureBadgerRunDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dcnetio")
+	unexpected := func() error { t.Fatal("unexpected privileged creation"); return nil }
+	if _, err := ensureBadgerRunDir(dir, 1000, unexpected); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing directory as daemon: %v", err)
+	}
+	failure := errors.New("tmpfiles failed")
+	if _, err := ensureBadgerRunDir(dir, 0, func() error { return failure }); !errors.Is(err, failure) {
+		t.Fatalf("creation error: %v", err)
+	}
+	if _, err := ensureBadgerRunDir(dir, 0, func() error { return nil }); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("creation without directory: %v", err)
+	}
+	if _, err := ensureBadgerRunDir(dir, 0, func() error { return os.Mkdir(dir, 0710) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureBadgerRunDir(dir, 1000, unexpected); err != nil {
+		t.Fatal(err)
+	}
+	link := dir + "-link"
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	file := dir + "-file"
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, link, file} {
+		if _, err := ensureBadgerRunDir(path, 0, unexpected); err == nil {
+			t.Errorf("accepted unsafe path %s", path)
+		}
+	}
+}
+
+func TestBadgerDirectoryOwnership(t *testing.T) {
+	const mode = os.ModeDir | os.ModeSetgid | 0710
+	if !validBadgerDir(mode, 0, 42, 42) {
+		t.Fatal("rejected standard directory")
+	}
+	for _, m := range []os.FileMode{os.ModeDir | 0755, mode &^ os.ModeSetgid, mode | 0020, mode | 0001, mode &^ os.ModeDir, os.ModeSymlink | 0710} {
+		if validBadgerDir(m, 0, 42, 42) {
+			t.Errorf("accepted %v", m)
+		}
+	}
+	if validBadgerDir(mode, 1, 42, 42) || validBadgerDir(mode, 0, 0, 42) {
+		t.Fatal("accepted wrong owner or group")
+	}
+}
+
+func TestReconcileRunningBadgerWithoutSocketPreservesSession(t *testing.T) {
+	generation := func() (string, error) { return "generation", nil }
+	mutate := func() error { t.Fatal("interrupted an existing session"); return nil }
+	err := reconcileBadgerServiceInstanceWith(generation, generation, func() (bool, error) { return false, nil }, func() (bool, error) { return true, nil }, mutate, mutate)
+	if err == nil || !strings.Contains(err.Error(), "socket unavailable") {
+		t.Fatalf("unexpected result: %v", err)
 	}
 }

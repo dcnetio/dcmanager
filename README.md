@@ -218,7 +218,7 @@ badgerService:
   ipfslitePath: /opt/dcnetio/disks/ipfslite
 ```
 
-3. 检查 `/run/dcnetio` 已存在。切换挂载方式后，旧的 DCStorage 容器可能需要重建。若出现 `configuration drift`，按下方排查表处理。
+3. 在安装包解压目录执行 `bash scripts/repair-badger-dir.sh --check`，检查运行目录和开机规则。只替换过 `dc` 的节点请参照[批量排查和修复](docs/badger-service-upgrade.zh-CN.md#批量排查和修复)。切换挂载方式后，旧的 DCStorage 容器可能需要重建。若出现 `configuration drift`，按下方排查表处理。
 4. 运行 `sudo systemctl restart dc.service`，再执行 `dc start storage`。管理器先启动 Badger，最多等待 30 秒确认 socket 可连接，再启动 DCStorage。首次迁移请按此顺序统一启动。
 5. 通过 `dc status badger` 和 `dc log storage 100` 确认服务可连接且存储完成初始化。仅 socket 开始监听时，数据库可能仍未打开。
 

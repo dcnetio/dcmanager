@@ -52,3 +52,9 @@ with backup, and an unrelated existing command file. Regional image tests verify
 all five pulls and unchanged configuration after a partial pull failure.
 
 CI and release builds run both script suites and the Go maintenance tests.
+
+The installer test also checks the repair script in an isolated fixture,
+including a missing directory after reboot, read-only checks, symlink rejection
+and preservation of conflicting rules before stopping the manager. On Linux
+with systemd-tmpfiles installed, a temporary directory and the current user's
+numeric IDs exercise real rule parsing, permissions and socket creation.

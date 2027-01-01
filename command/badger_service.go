@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -141,12 +145,77 @@ func startBadgerServiceInDocker() error {
 	if err != nil {
 		return err
 	}
+	if err := prepareBadgerRunDir(); err != nil {
+		return err
+	}
 	hostConfig := badgerServiceHostConfig(mode)
 	containerConfig := badgerServiceContainerConfig(mode, image, badgerCfg.BadgerService.Socket, badgerCfg.BadgerService.IPFSLitePath)
 	if err := util.StartContainer(context.Background(), badgerServiceContainerName, false, containerConfig, hostConfig); err != nil {
 		return fmt.Errorf("start badger service container: %w", err)
 	}
 	return waitForBadgerServiceSocket(badgerCfg.BadgerService.Socket, 30*time.Second)
+}
+
+func prepareBadgerRunDir() error {
+	group, err := user.LookupGroup("dcnetio")
+	if err != nil {
+		return fmt.Errorf("resolve host group dcnetio: %w", err)
+	}
+	gid, err := strconv.ParseUint(group.Gid, 10, 32)
+	if err != nil {
+		return fmt.Errorf("invalid dcnetio group ID: %w", err)
+	}
+	info, err := ensureBadgerRunDir(badgerServiceRunDir, os.Geteuid(), createBadgerRunDir)
+	if err != nil {
+		return badgerDirError(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return badgerDirError(fmt.Errorf("cannot determine ownership of %s", badgerServiceRunDir))
+	}
+	if !validBadgerDir(info.Mode(), stat.Uid, stat.Gid, uint32(gid)) {
+		return badgerDirError(fmt.Errorf("%s requires 2710 root:dcnetio, got %s uid=%d gid=%d", badgerServiceRunDir, info.Mode(), stat.Uid, stat.Gid))
+	}
+	if err := syscall.Access(badgerServiceRunDir, 1); err != nil {
+		return fmt.Errorf("cannot traverse %s: %w; check dcnetio group membership and re-login", badgerServiceRunDir, err)
+	}
+	return nil
+}
+
+func validBadgerDir(mode os.FileMode, uid, gid, expectedGID uint32) bool {
+	return mode == os.ModeDir|os.ModeSetgid|0710 && uid == 0 && gid == expectedGID
+}
+
+func badgerDirError(err error) error {
+	return fmt.Errorf("prepare Badger Service socket directory: %w; run sudo bash scripts/repair-badger-dir.sh from the dcmanager package on the Docker host", err)
+}
+
+// The system service prepares /run before dropping privileges. A direct
+// root invocation can also recover a missing directory without a reboot.
+func createBadgerRunDir() error {
+	cmd := exec.Command("/usr/bin/systemd-tmpfiles", "--create", "-")
+	cmd.Stdin = strings.NewReader("d " + badgerServiceRunDir + " 2710 root dcnetio -\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("systemd-tmpfiles: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func ensureBadgerRunDir(path string, uid int, create func() error) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && uid == 0 {
+		if err := create(); err != nil {
+			return nil, fmt.Errorf("create %s: %w", path, err)
+		}
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0022 != 0 {
+		return nil, fmt.Errorf("%s must be a real directory without group or other write access (expected 2710 root:dcnetio)", path)
+	}
+	return info, nil
 }
 
 func badgerServiceHostConfig(mode string) *container.HostConfig {
@@ -250,7 +319,7 @@ func waitForBadgerServiceSocket(socketPath string, timeout time.Duration) error 
 }
 
 func checkUnixSocketListening(socketPath string, timeout time.Duration) error {
-	info, err := os.Stat(socketPath)
+	info, err := os.Lstat(socketPath)
 	if err != nil {
 		return err
 	}
@@ -433,6 +502,10 @@ func reconcileBadgerServiceInstanceLocked() error {
 	if !config.RunningConfig.BadgerServiceEnabled || !checkDcnodeCmdState() {
 		return nil
 	}
+	// Do not stop a working storage session if the host cannot mount its replacement.
+	if err := prepareBadgerRunDir(); err != nil {
+		return err
+	}
 	return reconcileBadgerServiceInstanceWith(
 		badgerServiceInstance,
 		func() (string, error) {
@@ -467,6 +540,12 @@ func reconcileBadgerServiceInstanceWith(
 	}
 	if nodeErr != nil {
 		return fmt.Errorf("check dcstorage status: %w", nodeErr)
+	}
+	// Starting an already-running container is a no-op. Its bind mount may
+	// still point at a deleted directory. Keep any existing client session
+	// intact while the socket is starting or requires operator intervention.
+	if currentErr == nil && !serviceReady {
+		return fmt.Errorf("Badger Service running but socket unavailable under %s; if persistent, check the bind mount and schedule a coordinated restart (dc stop badger, dc start storage)", badgerServiceRunDir)
 	}
 	if currentErr == nil && expectedErr == nil && serviceReady && nodeRunning && expected == current {
 		return nil

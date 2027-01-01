@@ -8,6 +8,10 @@ Requires=docker.service
 User=dcnetio
 Group=dcnetio
 SupplementaryGroups=docker
+# Recreate the socket directory even on hosts missing the boot-time rule.
+# Only the fixed tmpfiles command runs as root. Keep dc unprivileged.
+# Keep the daemon available for local storage if preparation fails.
+ExecStartPre=-+/bin/sh -ec 'echo "d /run/dcnetio 2710 root dcnetio -" | /usr/bin/systemd-tmpfiles --create -'
 ExecStart=/opt/dcnetio/bin/dc upgrade daemon
 Restart=always
 RestartSec=10
